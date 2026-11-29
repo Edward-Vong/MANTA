@@ -1,5 +1,7 @@
 import uuid
 import json
+import requests
+
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -188,15 +190,30 @@ class PolicyManager:
     if decision is None:
       return None
 
-    accepted = await self.rotation_coordinator.rotate(decision)
+    # API endpoint specified in rotation_api.py
+    url = "http://127.0.0.1:8080/rotation/interval"
+    payload = {
+      "reason": f"{decision.reason}",
+    }
 
-    if accepted == True:
+    try:
+      response = requests.post(url, json=payload, timeout=5)
+      response.raise_for_status() # RotationCoordinator can respond with 4XX error, output here if so
+      print("Status Code:", response.status_code)
+      print("Response Body:", response.json())
+    except requests.exceptions.RequestException as e:
+      print("Request failed:", e)
+
+    # Rotation Coordinator interval update successful, responded with 200, update own Policy Manager interval
+    if response.status_code == 200:
       if decision.reason == "Poor":
         self.interval += 1
       elif decision.reason == "Good":
-        self.interval -= 1
+        self.interval -= 1     
+      return True 
 
-    return await self.rotation_coordinator.wait(decision.request_id) if accepted.accepted else accepted
+    # POST to Rotation Coordinator has failed, or update did not go through
+    return False 
 
   # Check observation object from TelemetryCollector
   async def evaluate_observation(self, service_id, observation):
