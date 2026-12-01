@@ -1,10 +1,11 @@
-import uuid
+import asyncio
 import json
-import requests
-
+import logging
+import uuid
 from dataclasses import dataclass
-from typing import Protocol
+from http.client import HTTPConnection, HTTPException
 
+from controller.rotation_api import INTERVAL_PATH
 from controller.rotator import RotationRequest
 
 """
@@ -17,32 +18,45 @@ Telemetry functionality is confined in TelemetryCollector and TelemetryObservati
 Flow:
 1. Creation stage
 - Make a Policy Manager and Rotation Coordinator, linked to each other
-- Make Telemetry Collector, must supply service to listen to upon creation
-  - For testing purposes, just supply None as the service
+- Make a Telemetry Collector with a source that supplies network samples
+  - The VM demo uses TelemetrySimulator and passes the controller's interval API port to PolicyManager
+  - For testing purposes, just supply None as the service to use the built-in healthy sample
 
 2. Run PolicyManager.tick() -> supply service ID, elapsed time for observation, and the TelemetryCollector
+- The VM demo calls tick() once per ten-second telemetry window
+- If the collector argument is omitted, tick() calls run_once() to track elapsed time for that service
+  - When the interval expires, request_rotation() sends the scheduled request directly to the Rotation Coordinator
 
 3. tick() calls run_with_telemetry()
-- This calls TelemetryCollector.observe(), which collects network data
+- This calls TelemetryCollector.observe(), which reads one sample from the source
 - TelemetryCollector.observe() calls TelemetryCollector.analyze_network(), which analyzes the telemetry
   data and returns a status and reasoning in one observation object
 
 4. run_with_telemetry() then calls evaluate_observation() -> Automatically supplies observation from TelemetryCollector
-- Checks that the observation is legitimate and is from a TelemetryCollector
+- Checks that the observation is a TelemetryObservation
+- "Good" or "Poor" requests an interval update. "No data" skips the update for that window
 
-5. evaluate_observation() calls _trigger_rotation(), which builds a request to the Rotation Coordinator
-
-ROTATION COORDINATOR GETS INVOLVED HERE
-6. _trigger_rotation() calls request_rotation(), which sends a request directly to the Rotation Coordinator
+5. evaluate_observation() calls _trigger_rotation(), which builds a RotationRequest
 - Passes:
     request_id,
     service_id,
     policy_id,
-    reason,
-    telemetry_explanation
-- Awaits response from Rotation Coordinator (i.e. Interval Update Success/Failure)
+    reason
+- Keeps the telemetry explanation in the local policy result
+
+ROTATION COORDINATOR GETS INVOLVED HERE
+6. _trigger_rotation() calls request_rotation(), which sends feedback to the controller's interval API
+- Posts the reason as JSON to /rotation/interval on loopback
+- Awaits the controller's response and stores the returned interval_seconds
+  - "Good" shortens the interval by one second, down to a one-second minimum
+  - "Poor" lengthens the interval by one second
+  - If the update fails, PolicyManager keeps its last interval and the demo stops
+- When the interval expires, the demo calls RotationCoordinator.rotate() to perform the handoff
+  - The client probes the origin through the new VPS and checks that the retired address times out
 
 """
+
+log = logging.getLogger(__name__)
 
 # TELEMETRY DATA CLASS
 @dataclass(frozen=True)
@@ -63,15 +77,14 @@ class TelemetryObservation:
       raise ValueError("telemetry observations require a non-empty reason")
 
 # TELEMETRY COLLECTOR
-# Protocol currently not used
-class TelemetryCollector(Protocol):
+class TelemetryCollector:
   """
   Source boundary for a telemetry collector.
   Defines analysis algorithms for interpreting network statistics and creating summaries.
   """
 
   # For test purposes, replace with any sample data record from /telemetry_data
-  emulation_data = json.loads({
+  emulation_data = {
     "source": "synthetic",
     "collected_at": "2026-11-18T21:34:25.393484Z",
     "scenario": "healthy",
@@ -90,7 +103,7 @@ class TelemetryCollector(Protocol):
     "handoff_attempts": 1,
     "handoff_failures": 0,
     "handoff_failure_percent": 0.0
-  })
+  }
 
   # Initialize new TelemetryCollector with connection to service with service_id
   def __init__(self, service):
@@ -102,22 +115,16 @@ class TelemetryCollector(Protocol):
   def observe(self, elapsed, service_id: str) -> TelemetryObservation:
       """Return one already-classified observation for a service."""
 
-      # Collect and return stats from service here for ELAPSED seconds
-      # Should be the same JSON format as the telemetry emulator
-
-      observation = TelemetryObservation()
-
-      # Currently just returns static emulation data
-      # REPLACE WITH SERVICE INTEGRATION
-      service_network_stats = self.emulation_data
-
-      return self.analyze_network(observation, service_network_stats)
+      stats = self.emulation_data if self.service is None else self.service.fetch_network_parameters()
+      return self.analyze_network(elapsed, stats)
 
   # Builds an observation object using network stats
   # Observation object contains both status and a list of reasons for explainability
-  def analyze_network(observation, stats):
+  def analyze_network(self, elapsed, stats):
       issues_identified = []
 
+      if not stats.get("packets_sent") and not stats.get("handoff_attempts"):
+          return TelemetryObservation(False, "No data", elapsed, ["No observations in this window"])
       reason = "Good"
 
       latency_issue = False
@@ -125,8 +132,10 @@ class TelemetryCollector(Protocol):
       handoff_issue = False
 
       for key, value in stats.items():
+          if value is None:
+              continue
           if key == "rtt_ms" and value > 80:
-              issues_identified.append("Average RTT over 90 ms")
+              issues_identified.append("Average RTT over 80 ms")
               latency_issue = True
           elif key == "rtt_p95_ms" and value > 60:
               issues_identified.append("95th percentile RTT over 60 ms")
@@ -149,23 +158,20 @@ class TelemetryCollector(Protocol):
       else:
           issues_identified.append("No network issues identified")
 
-      observation.reason = reason
-      observation.explanation = issues_identified
-      observation.rotation_requested = True
-
-      return observation
+      return TelemetryObservation(True, reason, elapsed, issues_identified)
 
 # POLICY MANAGER
 class PolicyManager:
   """Defines rotation interval algorithms and telemetry feedback loop."""
 
   # Initialize new PolicyManager with connections and initial interval
-  def __init__(self, rotation_coordinator, telemetry_collector, initial_interval):
+  def __init__(self, rotation_coordinator, telemetry_collector, initial_interval, *, api_port=8080):
     """Initializes this policy manager with a rotation coordinator, telemetry collector, and initial interval."""
     
     self.rotation_coordinator = rotation_coordinator
     self.telemetry_collector = telemetry_collector
     self.interval = initial_interval
+    self.api_port = api_port
     self._elapsed = {}
     self._in_flight = set()
     self._issued_request_ids = set()
@@ -180,40 +186,35 @@ class PolicyManager:
   # Send direct command to Rotation Coordinator
   # If update successful, update own interval as well
   async def request_rotation(self, decision: RotationRequest | None):
-    """Hand an explicit rotation request to the coordinator.
-
-    ``None`` represents a policy decision not to rotate and therefore does
-    not call the coordinator or gateway.  The coordinator remains responsible
-    for allocating the next MappingGeneration and running its lifecycle.
-    """
+    """Send telemetry feedback over HTTP or execute a scheduled rotation."""
 
     if decision is None:
       return None
+    if decision.policy_id == "interval":
+      return await self.rotation_coordinator.rotate(decision)
 
     # API endpoint specified in rotation_api.py
-    url = "http://127.0.0.1:8080/rotation/interval"
-    payload = {
-      "reason": f"{decision.reason}",
-    }
+    def post_feedback():
+      connection = HTTPConnection("127.0.0.1", self.api_port, timeout=5)
+      try:
+        connection.request("POST", INTERVAL_PATH, json.dumps({"reason": decision.reason}),
+                           {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.status != 200:
+          raise ValueError(f"Rotation API returned HTTP {response.status}")
+        seconds = json.load(response)["interval_seconds"]
+        if type(seconds) is not int or seconds < 1:
+          raise ValueError("Rotation API returned an invalid interval")
+        return seconds
+      finally:
+        connection.close()
 
     try:
-      response = requests.post(url, json=payload, timeout=5)
-      response.raise_for_status() # RotationCoordinator can respond with 4XX error, output here if so
-      print("Status Code:", response.status_code)
-      print("Response Body:", response.json())
-    except requests.exceptions.RequestException as e:
-      print("Request failed:", e)
-
-    # Rotation Coordinator interval update successful, responded with 200, update own Policy Manager interval
-    if response.status_code == 200:
-      if decision.reason == "Poor":
-        self.interval += 1
-      elif decision.reason == "Good":
-        self.interval -= 1     
-      return True 
-
-    # POST to Rotation Coordinator has failed, or update did not go through
-    return False 
+      self.interval = await asyncio.to_thread(post_feedback)
+      return True
+    except (OSError, HTTPException, ValueError, KeyError, TypeError) as e:
+      log.error("Rotation interval update failed: %s", e)
+      return False
 
   # Check observation object from TelemetryCollector
   async def evaluate_observation(self, service_id, observation):
@@ -303,6 +304,8 @@ class PolicyManager:
 
   # Builds a new rotation request, hands to request_rotation function which does the actual sending
   async def _trigger_rotation(self, service_id, reason, policy_id, telemetry_explanation):
+    if service_id in self._in_flight:
+      return {"triggered": False, "service_id": service_id, "reason": "rotation_in_flight"}
     request_id = f"policy-{uuid.uuid4().hex}"
     while request_id in self._issued_request_ids:
       request_id = f"policy-{uuid.uuid4().hex}"
@@ -312,7 +315,6 @@ class PolicyManager:
       service_id=service_id,
       policy_id=policy_id,
       reason=reason,
-      telemetry_explanation=telemetry_explanation
     )
 
     self._in_flight.add(service_id)
@@ -322,6 +324,8 @@ class PolicyManager:
         "triggered": True,
         "service_id": service_id,
         "request_id": request_id,
+        "reason": reason,
+        "explanation": telemetry_explanation,
         "result": result,
       }
     finally:

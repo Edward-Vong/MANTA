@@ -2,6 +2,7 @@
 
 import asyncio
 from email.parser import Parser
+from functools import partial
 import json
 import logging
 import os
@@ -19,6 +20,8 @@ from controller.rotator import (
     IdentityPool, JsonStateStore, MappingGeneration, PublicIdentity,
     RotationConfig, RotationCoordinator, RotationRequest, RotationState,
 )
+from policy.policy import PolicyManager, TelemetryCollector
+from policy.telemetry_emulator import TelemetrySimulator, WINDOW_SECONDS
 
 
 log = logging.getLogger("demos.mininet_rotation")
@@ -108,12 +111,12 @@ def client_handoff(service_id, interface, gateway_ip, key_path):
     json.dump(acknowledge(update, key, ready=prepared), sys.stdout)
 
 
-async def wait_for_rotation_interval(interval):
-    """Wait for the current interval, checking for updates while waiting."""
+async def wait_for_rotation_interval(interval, probe):
+    """Keep sending client requests while waiting for the current rotation interval."""
     loop = asyncio.get_running_loop()
     started = loop.time()
     while (remaining := interval.seconds - (loop.time() - started)) > 0:
-        await asyncio.sleep(min(remaining, 1))
+        await asyncio.gather(asyncio.to_thread(probe), asyncio.sleep(min(remaining, 1)))
 
 
 async def run(run_dir, client_pid, interface, gateway_ip, public_ip, *, debug=False):
@@ -147,15 +150,18 @@ async def run(run_dir, client_pid, interface, gateway_ip, public_ip, *, debug=Fa
             raise RuntimeError(f"The gateway could not enable the first route to {serving}.")
         await coordinator.recover()
         interval = RotationInterval()
-        with serve_rotation_api(interval.adjust) as server:
-            log.info("Rotation API listening at http://127.0.0.1:%d%s", server.server_port, INTERVAL_PATH)
+
+        async def check_rotations():
             current = initial
-            client.probe(current.identity, backends[0], origin_marker)
+            await asyncio.to_thread(client.probe, current.identity, backends[0], origin_marker)
             for number, expected in enumerate(backends[1:] + backends[:1], start=1):
                 previous = current
+                source = backends[number - 1]
+                serving = source["name"]
                 name = expected["name"]
                 log.info("Waiting to switch to %s (current interval: %d seconds).", name, interval.seconds)
-                await wait_for_rotation_interval(interval)
+                probe = partial(client.probe, current.identity, source, origin_marker)
+                await wait_for_rotation_interval(interval, probe)
                 log.info("Switch %d of %d. Moving traffic from %s to %s.",
                          number, len(backends), serving, name)
                 result = await coordinator.rotate(RotationRequest(uuid4().hex, initial.service_id))
@@ -166,11 +172,28 @@ async def run(run_dir, client_pid, interface, gateway_ip, public_ip, *, debug=Fa
                 if current.internal_endpoint.public_ip != expected["ip"]:
                     raise RuntimeError(f"The rotator selected {current.internal_endpoint.public_ip}. "
                                        f"This switch should have selected {name} at {expected['ip']}.")
-                client.probe(current.identity, expected, origin_marker)
-                serving = name
-                client.probe(previous.identity, None, None, retired=True)
+                await asyncio.to_thread(client.probe, current.identity, expected, origin_marker)
+                await asyncio.to_thread(client.probe, previous.identity, None, None, retired=True)
+
+        with serve_rotation_api(interval.adjust) as server:
+            log.info("Rotation API listening at http://127.0.0.1:%d%s", server.server_port, INTERVAL_PATH)
+            collector = TelemetryCollector(TelemetrySimulator())
+            policy = PolicyManager(coordinator, collector, interval.seconds, api_port=server.server_port)
+            rotations = asyncio.create_task(check_rotations())
+            try:
+                while not rotations.done():
+                    feedback = await policy.tick(initial.service_id, WINDOW_SECONDS, collector)
+                    if feedback["triggered"] and not feedback["result"]:
+                        raise RuntimeError("The controller did not accept the policy interval update.")
+                    log.info("Synthetic telemetry: %s. Rotation interval: %d seconds.",
+                             feedback["reason"], interval.seconds)
+                    await asyncio.wait({rotations}, timeout=WINDOW_SECONDS)
+                await rotations
+            finally:
+                rotations.cancel()
+                await asyncio.gather(rotations, return_exceptions=True)
             log.info("PASS. All %d VPS hosts forwarded to the origin in order. The final request used %s.",
-                     len(backends), serving)
+                     len(backends), backends[0]["name"])
     finally:
         try:
             await coordinator.close()

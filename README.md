@@ -10,7 +10,7 @@ Policy Manager → Rotation Coordinator → AsyncBmv2CoordinatorAdapter
 → Bmv2P4RuntimeGateway → BMv2/P4 pipeline → protected HTTP service
 ```
 
-- The Policy Manager owns timing and rotation decisions.
+- The Policy Manager classifies telemetry and sends interval feedback to the controller. The demo requests a rotation when that interval expires.
 - The Rotation Coordinator owns allocation, orchestration, lifecycle, persistence, and recovery.
 - `AsyncBmv2CoordinatorAdapter` adapts the coordinator's asynchronous generation-object API.
 - `Bmv2P4RuntimeGateway` performs P4Runtime table writes.
@@ -31,6 +31,8 @@ Run the P4 demo in the Ubuntu VM with:
 - Mininet;
 - the P4Runtime Python virtual environment at `$HOME/venvs/p4runtime`;
 - Python P4Runtime bindings and gRPC dependencies.
+
+`network/setup-vm.sh` sets up the Mininet/Ryu practice environment. The BMv2 demo also requires the P4 toolchain and the P4Runtime Python environment listed above.
 
 When required by the installed protobuf bindings, set:
 
@@ -128,6 +130,8 @@ sudo BMV2_SWITCH_BIN=/home/manta/opt/p4/bin/simple_switch_grpc \
 
 The demo starts one origin (`server`) and four HTTP relays on separate site networks. The client uses the active public address. BMv2 selects a VPS, which forwards the request to the origin's HTTP service address. Each response carries a marker from the origin and a header added by the forwarding VPS.
 
+The same command starts the telemetry emulator, policy manager, and controller's local interval API. The policy checks a synthetic sample every ten seconds. Good conditions shorten the interval by one second down to a one-second minimum. Poor conditions lengthen it by one second. While waiting to rotate, the client also sends real HTTP probes through the active VPS. A rejected policy update or a failed forwarding check makes the demo exit with an error.
+
 | Generation | Client connects to | VPS forwarding to the origin |
 |---|---|---|
 | 1 | `10.0.0.100:8080` | `vps1` at `10.0.1.2:80` |
@@ -151,7 +155,7 @@ Before switching traffic, the coordinator sends the next public address to every
 
 In the VM demo, a client process receives the update over a private pipe inside its Mininet network namespace. It verifies the update, installs a route to the public address through its local router, and reports whether preparation succeeded. The demo provisions a fresh key in its private temporary directory for each run and allows two attempts of up to two seconds each. Applications supply their own client sessions, transport, and keys to `HandoffControl`. The topology shuts down after the checks and the log remains available.
 
-Run the automated suite from the repository root with `python3 -m unittest discover -s tests -v`. The handoff tests exercise client preparation, authentication, retries, cancellation, and rollback without requiring Mininet.
+From any checkout, run `python3 -m unittest policy.test_policy -v` to exercise the policy and its HTTP connection to the controller with Python 3.10 or later. If the local `tests/` directory is present, `python3 -m unittest discover -s tests -v` also covers client preparation, authentication, retries, and rollback. Git excludes that directory. The live site-isolation check requires the Mininet VM.
 
 Expected rotation results are:
 
