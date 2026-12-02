@@ -74,7 +74,11 @@ class TelemetryObservation:
 
   def __post_init__(self):
     if not isinstance(self.reason, str) or not self.reason.strip():
-      raise ValueError("telemetry observations require a non-empty reason")
+      log.error("Telemetry: Object error, telemetry decision (Good/Poor) is not a string")
+      raise ValueError("Telemetry decision (Good/Poor) is not a string")
+    elif not self.reason.strip():
+      log.error("Telemetry: Object error, telemetry decision is empty")
+      raise ValueError("Telemetry decision is empty")
 
 # TELEMETRY COLLECTOR
 class TelemetryCollector:
@@ -108,7 +112,7 @@ class TelemetryCollector:
   # Initialize new TelemetryCollector with connection to service with service_id
   def __init__(self, service):
       """Connect this telemetry collector to a service."""
-      
+      log.info(f"Telemetry: Collector connected to service {service}")
       self.service = service
 
   # Make an observation of the network for X seconds, then calls analysis function
@@ -116,6 +120,7 @@ class TelemetryCollector:
       """Return one already-classified observation for a service."""
 
       stats = self.emulation_data if self.service is None else self.service.fetch_network_parameters()
+      log.info("Telemetry: Collector received network telemetry data.")
       return self.analyze_network(elapsed, stats)
 
   # Builds an observation object using network stats
@@ -158,6 +163,12 @@ class TelemetryCollector:
       else:
           issues_identified.append("No network issues identified")
 
+      log.info(f"Telemetry: Analysis complete, conditions {reason}")
+
+      if (reason == "Poor"):
+         pretty_print_issues = ", ".join(issues_identified)
+         log.info(f"Telemetry: Network issues are {pretty_print_issues}")
+            
       return TelemetryObservation(True, reason, elapsed, issues_identified)
 
 # POLICY MANAGER
@@ -180,6 +191,8 @@ class PolicyManager:
   def request_interval_update(self, requested_interval):
     """Updates own policy timing without sending an interval to the coordinator."""
 
+    log.info("Policy: Changed own rotation interval.")
+
     self.interval = requested_interval
     return "Interval changed"
 
@@ -189,8 +202,10 @@ class PolicyManager:
     """Send telemetry feedback over HTTP or execute a scheduled rotation."""
 
     if decision is None:
+      log.error("Policy: Rotation request received no RotationRequest object, no request initiated.")
       return None
     if decision.policy_id == "interval":
+      log.info("Policy: Interval change request received, passing to Rotation Coordinator.")
       return await self.rotation_coordinator.rotate(decision)
 
     # API endpoint specified in rotation_api.py
@@ -200,17 +215,22 @@ class PolicyManager:
         connection.request("POST", INTERVAL_PATH, json.dumps({"reason": decision.reason}),
                            {"Content-Type": "application/json"})
         response = connection.getresponse()
+        log.info("Policy: Posted telemetry feedback to Rotation Coordinator.")
         if response.status != 200:
+          log.error("Policy: Received HTTP status error from Rotation Coordinator.")
           raise ValueError(f"Rotation API returned HTTP {response.status}")
         seconds = json.load(response)["interval_seconds"]
         if type(seconds) is not int or seconds < 1:
+          log.error("Policy: Rotation Coordinator responsed with invalid interval.")
           raise ValueError("Rotation API returned an invalid interval")
+        log.info(f"Policy: Received confirmation for new interval of {seconds}.")
         return seconds
       finally:
         connection.close()
 
     try:
       self.interval = await asyncio.to_thread(post_feedback)
+      log.info("Policy: Successfully synchronized own rotation interval.")
       return True
     except (OSError, HTTPException, ValueError, KeyError, TypeError) as e:
       log.error("Rotation interval update failed: %s", e)
@@ -221,14 +241,17 @@ class PolicyManager:
     """Turn one telemetry observation into a rotation decision."""
 
     if not isinstance(observation, TelemetryObservation):
+      log.error("Policy: Attempted to evaluate a telemetry observation, but none was provided.")
       raise TypeError("Policy changes requires a TelemetryObservation")
     if not observation.rotation_requested:
+      log.error("Policy: Observation received, but no rotation requested, should be investigated")
       return {
         "triggered": False,
         "service_id": service_id,
         "reason": observation.reason,
         "explanation": observation.explanation,
       }
+    log.info("Policy: Received valid observatioon, triggering interval update process.")
     return await self._trigger_rotation(service_id, observation.reason, "telemetry", observation.explanation)
 
   # Call TelemetryCollector to observe, analyze, and return status
@@ -236,6 +259,7 @@ class PolicyManager:
     """Fetch and evaluate one observation from a TelemetryCollector."""
 
     observation = collector.observe(elapsed, service_id)
+    log.info("Policy: Received observation object from Telemetry Collector.")
     return await self.evaluate_observation(service_id, observation)
 
   # Perform one full feedback loop, initiates telemetry collection, analysis, status fetch, and rotation request
@@ -249,7 +273,9 @@ class PolicyManager:
     """
 
     if collector is not None:
+      log.info("Policy: Initiating one feedback loop using Telemetry Collector.")
       return await self.run_with_telemetry(service_id, elapsed, collector)
+    log.info("Policy: Initiating one feedback loop. No Telemetry Collector provided.")
     return await self.run_once(service_id, elapsed)
 
   # Reset scheduling for connected services
@@ -258,12 +284,16 @@ class PolicyManager:
 
     if service_id is None:
       if self._in_flight:
+        log.error("Policy: WARNING, attempted full scheduling reset while rotations are active.")
         raise RuntimeError("cannot reset schedules while rotations are in flight")
       self._elapsed.clear()
+      log.info("Policy: Reset scheduling.")
       return
 
     if service_id in self._in_flight:
+      log.error(f"Policy: WARNING, attempted full scheduling reset while rotations are active for service {service_id}.")
       raise RuntimeError(f"cannot reset an in-flight schedule: {service_id}")
+    log.info(f"Policy: Reset scheduling for service {service_id}.")
     self._elapsed.pop(service_id, None)
 
   # Unused in feedback loop, tests updates when no telemetry data is involved
@@ -277,11 +307,14 @@ class PolicyManager:
     """
 
     if not isinstance(service_id, str) or not service_id.strip():
+      log.error(f"Policy: Received empty or invalid service_id ({service_id})")
       raise ValueError("service_id must be a non-empty string")
     if elapsed < 0:
+      log.error(f"Policy: Read negative elapsed time ({elapsed}), this is invalid.")
       raise ValueError("elapsed must not be negative")
 
     if service_id in self._in_flight:
+      log.error("Policy: Rotation not updated, currently being used/rotated.")
       return {
         "triggered": False,
         "reason": "rotation_in_flight",
@@ -291,6 +324,7 @@ class PolicyManager:
     accumulated = self._elapsed.get(service_id, 0) + elapsed
     if accumulated < self.interval:
       self._elapsed[service_id] = accumulated
+      log.error("Policy: Rotation not updated, interval time has not passed.")
       return {
         "triggered": False,
         "reason": "interval_not_elapsed",
@@ -300,11 +334,13 @@ class PolicyManager:
       }
 
     self._elapsed[service_id] = 0
+    log.info("Policy: Proceeding with rotation trigger, no Telemetry Collector involved.")
     return await self._trigger_rotation(service_id, "configured_interval_elapsed", "interval", ["No telemetry involved"])
 
   # Builds a new rotation request, hands to request_rotation function which does the actual sending
   async def _trigger_rotation(self, service_id, reason, policy_id, telemetry_explanation):
     if service_id in self._in_flight:
+      log.error("Policy: Rotation trigger failed, rotation currently in progress.")
       return {"triggered": False, "service_id": service_id, "reason": "rotation_in_flight"}
     request_id = f"policy-{uuid.uuid4().hex}"
     while request_id in self._issued_request_ids:
@@ -320,6 +356,8 @@ class PolicyManager:
     self._in_flight.add(service_id)
     try:
       result = await self.request_rotation(request)
+      log.info("Policy: Rotation trigger returned new rotation request as follows.")
+      log.info(request)
       return {
         "triggered": True,
         "service_id": service_id,
