@@ -84,6 +84,24 @@ client curl --fail --connect-timeout 5 http://10.0.0.100:8080/
 
 The BMv2 JSON and P4Info configure the pipeline. The mapping installer and gateway adapter install runtime table entries. Restarting BMv2 clears runtime table entries, so generation 1 must be installed again after every fresh BMv2 start.
 
+## P4/network implementation note
+
+The P4/network ownership boundary is `network/`, `network/p4/`, and `gateway/`; controller lifecycle remains in `controller/`, and policy decisions remain in `policy/`. The current pipeline is generation-aware and TCP-only: it parses Ethernet/IPv4/TCP, selects the active generation with a P4Runtime-programmed selector table, rewrites authorized IPv4/TCP/MAC mappings, updates TTL/checksums, and drops unmapped traffic. It also supports the verified demo IPv4-in-IPv4 path: P4 creates an outer protocol-4 header, Linux IPIP removes it at the selected VPS, and P4 handles the return decapsulation.
+
+The demo encapsulation boundary is IPv4-in-IPv4: P4 creates an outer IPv4 header with protocol 4 and preserves the inner IPv4/TCP packet; Linux IPIP on the selected VPS removes the outer header before the ordinary VPS proxy; return traffic is sent back through the tunnel toward `172.31.0.2`, where P4 removes the return outer header. No custom MANTA header is used. WireGuard is a future security layer, not current behavior.
+
+### Focused P4 data-plane demo
+
+The packet-processing presentation is complementary to the full rotation demo. `demos/p4_encapsulation_demo.py` shows the original inner packet, mapping/rewrite, IPv4-in-IPv4 encapsulation, VPS decapsulation and proxy response, return path, and unmapped-identity drop. Run it with:
+
+```bash
+sudo BMV2_SWITCH_BIN=/home/manta/opt/p4/bin/simple_switch_grpc \
+  python3 network/bmv2_topology.py \
+  --p4-demo "$HOME/venvs/p4runtime/bin/python"
+```
+
+The presentation log is `$HOME/manta-p4-demo.log`; packet and installer evidence is written to `$HOME/manta-p4-outer-capture.txt`, `$HOME/manta-p4-return-capture.txt`, `$HOME/manta-p4-vps.log`, and `$HOME/manta-p4-mapping-install.txt`. Follow the concise log with `tail -n 0 -F "$HOME/manta-p4-demo.log"`. Raw BMv2 debug output is diagnostic output, not the normal presentation view.
+
 ## Rotation Coordinator integration
 
 The coordinator uses the gateway adapter as follows:
@@ -176,4 +194,6 @@ An unmapped public identity must also fail.
 - no production scheduler;
 - no multi-service selector state;
 - selector state is controlled through P4Runtime table entries;
+- no established-flow preservation, production data-plane authentication/encryption, MTU/PMTU handling, or high-availability tunnel failover;
+- IPv4-in-IPv4 is implemented for the Mininet/BMv2 demo only; WireGuard and external cloud VPS deployment are not implemented;
 - `network/build/` contains generated artifacts, not source files, and should not be committed unless explicitly required.

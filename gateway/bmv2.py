@@ -2,6 +2,7 @@
 
 import asyncio
 import ipaddress
+import os
 import queue
 import sys
 from pathlib import Path
@@ -27,6 +28,8 @@ PUBLIC_GATEWAY_MAC = "02:00:00:00:01:01"
 INTERNAL_GATEWAY_MAC = "02:00:00:00:01:02"
 PUBLIC_NEXT_HOP_MAC = "02:00:00:00:00:01"
 PRIVATE_NEXT_HOP_MAC = "02:00:00:00:00:02"
+DEFAULT_IPIP_LOCAL_IP = "10.0.1.2"
+DEFAULT_IPIP_REMOTE_IP = "172.31.0.2"
 
 
 def _load_p4runtime_bindings():
@@ -297,12 +300,27 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
         p4info_path=DEFAULT_P4INFO_PATH,
         bmv2_json_path=DEFAULT_BMV2_JSON_PATH,
         *, backend_macs=None, trace_writes=True,
+        ipip_local_ip=None, ipip_remote_ip=None, ipip_destinations=None,
     ):
         self.p4runtime_address = p4runtime_address
         self.p4info_path = Path(p4info_path)
         self.bmv2_json_path = Path(bmv2_json_path)
         self.backend_macs = None if backend_macs is None else dict(backend_macs)
         self.trace_writes = trace_writes
+        self.ipip_local_ip = self._configured_ip(
+            ipip_local_ip or os.environ.get("MANTA_IPIP_LOCAL_IP", DEFAULT_IPIP_LOCAL_IP),
+            "MANTA_IPIP_LOCAL_IP",
+        )
+        self.ipip_remote_ip = self._configured_ip(
+            ipip_remote_ip or os.environ.get("MANTA_IPIP_REMOTE_IP", DEFAULT_IPIP_REMOTE_IP),
+            "MANTA_IPIP_REMOTE_IP",
+        )
+        configured_destinations = (
+            ipip_destinations
+            if ipip_destinations is not None
+            else os.environ.get("MANTA_IPIP_DESTINATIONS", "")
+        )
+        self.ipip_destinations = self._configured_destinations(configured_destinations)
         self._bindings = None
         self._p4info = None
         self._session = None
@@ -319,6 +337,49 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
         self._pre_activation = {}
         self._activation_committed = set()
         self._completed_rollbacks = set()
+
+    @staticmethod
+    def _configured_ip(value, name):
+        try:
+            return str(ipaddress.ip_address(value))
+        except ValueError as error:
+            raise ValueError(f"{name} must be a valid IP address") from error
+
+    @classmethod
+    def _configured_destinations(cls, value):
+        if isinstance(value, dict):
+            items = value.items()
+        elif isinstance(value, str) and value.strip():
+            items = []
+            for mapping in value.split(","):
+                try:
+                    inner_ip, outer_ip = mapping.split("=", 1)
+                except ValueError as error:
+                    raise ValueError(
+                        "MANTA_IPIP_DESTINATIONS must be inner_ip=outer_ip pairs"
+                    ) from error
+                items.append((inner_ip.strip(), outer_ip.strip()))
+        elif not value:
+            return {}
+        else:
+            raise ValueError("ipip_destinations must be a mapping or configuration string")
+
+        destinations = {}
+        for inner_ip, outer_ip in items:
+            destinations[cls._configured_ip(inner_ip, "IPIP inner endpoint")] = cls._configured_ip(
+                outer_ip, "IPIP outer destination"
+            )
+        return destinations
+
+    def _ipip_outer_destination(self, generation):
+        """Resolve an outer VPS destination separately from the inner service IP."""
+
+        inner_ip = generation.internal_endpoint.internal_ip
+        if inner_ip in self.ipip_destinations:
+            return self.ipip_destinations[inner_ip]
+        if inner_ip == DEFAULT_IPIP_LOCAL_IP:
+            return self.ipip_local_ip
+        return inner_ip
 
     def _not_implemented(self, operation, generation_id=None):
         return GatewayResult.failure(
@@ -349,6 +410,7 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
                 "public_identity_forward",
                 "internal_endpoint_reverse",
                 "active_generation_selector",
+                "encapsulation_selector",
             )
         }
         self._actions = {
@@ -357,6 +419,7 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
                 "set_forward_mapping",
                 "set_reverse_mapping",
                 "set_active_generation",
+                "set_encapsulation",
             )
         }
         self._selector_table = self._tables["active_generation_selector"]
@@ -372,6 +435,14 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
         )
         _validate_action_for_table(self._selector_table, self._selector_action)
         _action_parameter_ids(self._selector_action, [("generation_id", b"")])
+        encapsulation_table = self._tables["encapsulation_selector"]
+        encapsulation_action = self._actions["set_encapsulation"]
+        _required_match_fields(encapsulation_table, ("meta.active_generation_id",))
+        _validate_action_for_table(encapsulation_table, encapsulation_action)
+        _action_parameter_ids(
+            encapsulation_action,
+            [("outer_src_addr", b""), ("outer_dst_addr", b"")],
+        )
         self._session = P4RuntimeSession(
             grpc.insecure_channel(self.p4runtime_address), self._bindings
         )
@@ -433,6 +504,11 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
         )
         forward_action = self._actions["set_forward_mapping"]
         reverse_action = self._actions["set_reverse_mapping"]
+        encapsulation_table = self._tables["encapsulation_selector"]
+        encapsulation_action = self._actions["set_encapsulation"]
+        encapsulation_fields = _required_match_fields(
+            encapsulation_table, ("meta.active_generation_id",)
+        )
         forward = _table_entry(
             p4runtime_pb2,
             forward_table,
@@ -451,9 +527,37 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
             ],
             _action(p4runtime_pb2, reverse_action, reverse_parameters),
         )
+        encapsulation_parameters = (
+            # The P4 outer source is the configured IPIP peer; the outer
+            # destination is the selected Linux endpoint. These are distinct
+            # from the inner service endpoint above.
+            ("outer_src_addr", _bytes_ip(self.ipip_remote_ip)),
+            ("outer_dst_addr", _bytes_ip(self._ipip_outer_destination(generation))),
+        )
+        encapsulation = _table_entry(
+            p4runtime_pb2,
+            encapsulation_table,
+            [
+                _exact_match(
+                    p4runtime_pb2,
+                    encapsulation_fields["meta.active_generation_id"],
+                    _bytes_generation(generation.generation_id),
+                )
+            ],
+            _action(p4runtime_pb2, encapsulation_action, encapsulation_parameters),
+        )
         return (
             ("forward", forward_table, forward_action, forward_names, forward_values, forward_parameters, forward),
             ("reverse", reverse_table, reverse_action, reverse_names, reverse_values, reverse_parameters, reverse),
+            (
+                "encapsulation",
+                encapsulation_table,
+                encapsulation_action,
+                ("meta.active_generation_id",),
+                (_bytes_generation(generation.generation_id),),
+                encapsulation_parameters,
+                encapsulation,
+            ),
         )
 
     def _selector_entities(self, generation_id):
@@ -603,7 +707,11 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
             self._install_entries(normalized)
             key = (normalized.service_id, normalized.generation_id)
             self._generations[key] = normalized
-            return GatewayResult.ok("apply_mapping", "mapping entries installed", normalized.generation_id)
+            return GatewayResult.ok(
+                "apply_mapping",
+                "mapping and encapsulation entries installed",
+                normalized.generation_id,
+            )
         except Exception as error:
             if isinstance(error, ValueError):
                 return GatewayResult.failure(
@@ -633,7 +741,11 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
             self._generations[key] = normalized
             self._staged.add(key)
             self._verified.discard(key)
-            return GatewayResult.ok("stage_mapping", "mapping entries staged", normalized.generation_id)
+            return GatewayResult.ok(
+                "stage_mapping",
+                "mapping and encapsulation entries staged",
+                normalized.generation_id,
+            )
         except Exception as error:
             return self._failure("stage_mapping", normalized.generation_id, error)
 
@@ -646,9 +758,18 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
             self._ensure_ready()
             entities = self._mapping_entities(generation)
             if not all(self._read_table_entry(item[-1]) for item in entities):
-                return GatewayResult.failure("verify_staged", "NOT_READY", "one or more entries are missing", generation_id)
+                return GatewayResult.failure(
+                    "verify_staged",
+                    "NOT_READY",
+                    "one or more mapping or encapsulation entries are missing",
+                    generation_id,
+                )
             self._verified.add(key)
-            return GatewayResult.ok("verify_staged", "both mapping entries verified", generation_id)
+            return GatewayResult.ok(
+                "verify_staged",
+                "mapping and encapsulation entries verified",
+                generation_id,
+            )
         except Exception as error:
             return self._failure("verify_staged", generation_id, error)
 
@@ -694,7 +815,11 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
             self._generations.pop(key, None)
             self._staged.discard(key)
             self._verified.discard(key)
-            return GatewayResult.ok("retire_generation", "generation entries retired", generation_id)
+            return GatewayResult.ok(
+                "retire_generation",
+                "mapping and encapsulation entries retired",
+                generation_id,
+            )
         except Exception as error:
             return self._failure("retire_generation", generation_id, error)
 

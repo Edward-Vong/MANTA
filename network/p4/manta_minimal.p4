@@ -37,6 +37,7 @@ header tcp_t {
 
 struct headers_t {
     ethernet_t ethernet;
+    ipv4_t outer_ipv4;
     ipv4_t ipv4;
     tcp_t tcp;
 }
@@ -44,6 +45,7 @@ struct headers_t {
 struct metadata_t {
     bit<16> tcp_length;
     bit<32> active_generation_id;
+    bit<1> encapsulated_return;
 }
 
 parser ParserImpl(
@@ -65,6 +67,25 @@ parser ParserImpl(
     }
 
     state parse_ipv4 {
+        packet.extract(hdr.outer_ipv4);
+        transition select(hdr.outer_ipv4.protocol) {
+            8w4: parse_inner_ipv4;
+            default: parse_non_encapsulated_ipv4;
+        }
+    }
+
+    state parse_non_encapsulated_ipv4 {
+        hdr.ipv4 = hdr.outer_ipv4;
+        hdr.ipv4.setValid();
+        hdr.outer_ipv4.setInvalid();
+        transition select(hdr.ipv4.protocol) {
+            8w6: parse_tcp;
+            default: accept;
+        }
+    }
+
+    state parse_inner_ipv4 {
+        meta.encapsulated_return = 1;
         packet.extract(hdr.ipv4);
         transition select(hdr.ipv4.protocol) {
             8w6: parse_tcp;
@@ -138,6 +159,27 @@ control IngressImpl(
         standard_metadata.egress_spec = 1;
     }
 
+    // Optional forward-path encapsulation.  The table has no default action,
+    // so the existing non-encapsulated path remains the default behavior.
+    action set_encapsulation(
+        bit<32> outer_src_addr,
+        bit<32> outer_dst_addr
+    ) {
+        hdr.outer_ipv4.setValid();
+        hdr.outer_ipv4.version = 4;
+        hdr.outer_ipv4.ihl = 5;
+        hdr.outer_ipv4.diffserv = 0;
+        hdr.outer_ipv4.total_len = hdr.ipv4.total_len + 16w20;
+        hdr.outer_ipv4.identification = 0;
+        hdr.outer_ipv4.flags = 0;
+        hdr.outer_ipv4.frag_offset = 0;
+        hdr.outer_ipv4.ttl = 64;
+        hdr.outer_ipv4.protocol = 4;
+        hdr.outer_ipv4.hdr_checksum = 0;
+        hdr.outer_ipv4.src_addr = outer_src_addr;
+        hdr.outer_ipv4.dst_addr = outer_dst_addr;
+    }
+
     table public_identity_forward {
         key = {
             meta.active_generation_id: exact;
@@ -166,6 +208,16 @@ control IngressImpl(
         default_action = drop();
     }
 
+    table encapsulation_selector {
+        key = {
+            meta.active_generation_id: exact;
+        }
+        actions = {
+            set_encapsulation;
+        }
+        size = 16;
+    }
+
     apply {
         active_generation_selector.apply();
         if (hdr.ipv4.isValid() && hdr.tcp.isValid()) {
@@ -173,11 +225,31 @@ control IngressImpl(
             // the IPv4 total length minus that 20-byte header.
             meta.tcp_length = hdr.ipv4.total_len - 16w20;
         }
-        if (!hdr.ipv4.isValid() || !hdr.tcp.isValid() || hdr.ipv4.ttl <= 1) {
+        if (meta.encapsulated_return == 1 &&
+            (!hdr.outer_ipv4.isValid() ||
+             hdr.outer_ipv4.version != 4 ||
+             hdr.outer_ipv4.ihl != 5 ||
+             hdr.outer_ipv4.total_len < 16w40 ||
+             hdr.outer_ipv4.total_len < hdr.ipv4.total_len + 16w20)) {
+            drop();
+        } else if (!hdr.ipv4.isValid() ||
+                   !hdr.tcp.isValid() ||
+                   hdr.ipv4.version != 4 ||
+                   hdr.ipv4.ihl != 5 ||
+                   hdr.ipv4.ttl <= 1) {
+            drop();
+        } else if (meta.encapsulated_return == 1 &&
+                   standard_metadata.ingress_port != 2) {
             drop();
         } else if (standard_metadata.ingress_port == 1) {
             public_identity_forward.apply();
+            if (standard_metadata.egress_spec == 2) {
+                encapsulation_selector.apply();
+            }
         } else if (standard_metadata.ingress_port == 2) {
+            if (meta.encapsulated_return == 1) {
+                hdr.outer_ipv4.setInvalid();
+            }
             internal_endpoint_reverse.apply();
         } else {
             drop();
@@ -199,6 +271,24 @@ control ComputeChecksumImpl(
     inout metadata_t meta
 ) {
     apply {
+        update_checksum(
+            hdr.outer_ipv4.isValid(),
+            {
+                hdr.outer_ipv4.version,
+                hdr.outer_ipv4.ihl,
+                hdr.outer_ipv4.diffserv,
+                hdr.outer_ipv4.total_len,
+                hdr.outer_ipv4.identification,
+                hdr.outer_ipv4.flags,
+                hdr.outer_ipv4.frag_offset,
+                hdr.outer_ipv4.ttl,
+                hdr.outer_ipv4.protocol,
+                hdr.outer_ipv4.src_addr,
+                hdr.outer_ipv4.dst_addr
+            },
+            hdr.outer_ipv4.hdr_checksum,
+            HashAlgorithm.csum16
+        );
         update_checksum(
             hdr.ipv4.isValid(),
             {
@@ -247,6 +337,7 @@ control DeparserImpl(
 ) {
     apply {
         packet.emit(hdr.ethernet);
+        packet.emit(hdr.outer_ipv4);
         packet.emit(hdr.ipv4);
         packet.emit(hdr.tcp);
     }
