@@ -1,34 +1,23 @@
 # Network
 
-The network directory contains the original OVS practice topology and the current BMv2/P4 demo path.
+`network/` contains two separate paths:
 
-## OVS practice topology
+- `topology.py`: the original three-host Mininet/OVS practice topology;
+- `bmv2_topology.py`: the current routed BMv2/P4 demo topology.
 
-- [topology.py](topology.py): create the three-host OVS network.
-- All hosts share `10.0.0.0/24`.
-- This path is separate from the MANTA P4 gateway demo.
+The OVS path is not the MANTA data plane and remains unchanged.
 
 ## BMv2/P4 topology
 
-- [bmv2_topology.py](bmv2_topology.py): start the BMv2-oriented Mininet topology.
-Each endpoint has a point-to-point link to a router in a separate namespace. No endpoint shares an Ethernet segment with another endpoint. The public and private edge routers connect to BMv2 on ports 1 and 2. P4Runtime listens on `127.0.0.1:9559` in the VM.
+`bmv2_topology.py` creates a public edge (`client`, `scanner`) and a private edge (`vps1`–`vps4`, `server`) connected through BMv2. The public BMv2 interface is `bmv2_public` on port 1; the private interface is `bmv2_internal` on port 2. P4Runtime listens on `127.0.0.1:9559`.
 
-| Site | Private address | Permitted new connections |
-|---|---|---|
-| Client | `10.10.1.2` | Active public service on TCP 8080 |
-| Scanner | `10.10.2.2` | No forwarding to other sites |
-| VPS 1–4 | `10.0.1.2`, `10.0.2.2`, `10.0.3.2`, `10.0.4.2` | Origin service address `192.0.2.80:80` |
-| Origin (`server`) | `10.0.5.2` | Replies to forwarded requests |
+The topology configures namespace-local routes, firewall rules, and NAT for the HTTP prototype, then starts `simple_switch_grpc` after the Linux interfaces exist. It cleans up the process and Mininet namespaces on shutdown.
 
-The routers enforce these paths with namespace-local IPv4 firewall rules. Source NAT hides the client's private address from the VPS and each VPS's private address from the origin. The origin service address is internal to this emulation. For a live isolation check, stop any running topology and run the following from the repository root in the VM:
+When the topology starts, it creates deterministic Linux IPIP endpoints for every VPS by default (`mipip_vps1` through `mipip_vps4`). Each endpoint uses its VPS service address as local address, `172.31.0.2` as the BMv2-facing peer, and routes the client subnet through the tunnel. `MANTA_IPIP_VPS` can restrict setup to one VPS for the legacy single-VPS case; `MANTA_IPIP_TUNNEL` preserves its legacy single-name override. `MANTA_IPIP_TUNNEL_PREFIX`, `MANTA_IPIP_REMOTE_IP`, or `MANTA_IPIP_INNER_ROUTE` configure the multi-VPS defaults. Cleanup removes every configured route and tunnel idempotently.
 
-```bash
-sudo env MANTA_SITE_TESTS=1 python3 -m unittest discover -s tests -p test_site_isolation.py -v
-```
+## Build and start
 
-This checks live HTTP listeners locally, then checks all 42 directions between the seven sites and verifies that each VPS can reach the origin service address. It uses Mininet, `iptables-restore`, and `curl`. The rotation demo separately checks the client-to-origin path through BMv2 and all four relays.
-
-Build and start the demo in the Ubuntu VM:
+From the repository root in the Ubuntu VM:
 
 ```bash
 bash network/build_p4.sh
@@ -36,37 +25,43 @@ sudo BMV2_SWITCH_BIN=/home/manta/opt/p4/bin/simple_switch_grpc \
   python3 network/bmv2_topology.py
 ```
 
-The topology starts BMv2 after its Mininet interfaces exist and cleans up the BMv2 process during shutdown.
+The launcher expects regular files `network/build/manta_minimal.json` and `network/build/manta_minimal.p4info.txt`. `BMV2_SWITCH_BIN` is optional when the executable is on `PATH`.
 
-Use the [verbose rotation demo](../README.md#watch-a-rotation-in-the-vm) to exercise the protected HTTP service from the Mininet client and follow the coordinator in a second terminal.
+For the complete rotation demo:
 
-## P4 artifacts and static mapping
+```bash
+sudo BMV2_SWITCH_BIN=/home/manta/opt/p4/bin/simple_switch_grpc \
+  python3 network/bmv2_topology.py \
+  --rotation-demo "$HOME/venvs/p4runtime/bin/python"
+```
 
-- [build_p4.sh](build_p4.sh): compile `p4/manta_minimal.p4` into BMv2 JSON and P4Info.
-- [install_static_mapping.py](install_static_mapping.py): install generation 1 through `Bmv2P4RuntimeGateway`.
-- [p4/manta_minimal.p4](p4/manta_minimal.p4): minimal generation-aware forwarding and translation pipeline.
+For the focused packet-processing and encapsulation demo:
 
-After starting BMv2, run:
+```bash
+sudo BMV2_SWITCH_BIN=/home/manta/opt/p4/bin/simple_switch_grpc \
+  python3 network/bmv2_topology.py \
+  --p4-demo "$HOME/venvs/p4runtime/bin/python"
+```
+
+It writes the presentation log and packet evidence under `$HOME`, including `manta-p4-demo.log`, `manta-p4-outer-capture.txt`, and `manta-p4-return-capture.txt`. Follow the presentation log with `tail -n 0 -F "$HOME/manta-p4-demo.log"`.
+
+## P4 artifacts and mapping installer
+
+- `build_p4.sh` compiles `p4/manta_minimal.p4` for BMv2 v1model.
+- `p4/manta_minimal.p4` parses Ethernet/IPv4/TCP, selects a generation, rewrites authorized IPv4/TCP/MAC mappings, updates TTL/checksums, supports IPv4-in-IPv4 encapsulation/return decapsulation, and drops unmatched traffic.
+- `install_static_mapping.py` installs generation 1 through `Bmv2P4RuntimeGateway`.
+
+After starting BMv2:
 
 ```bash
 export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
 "$HOME/venvs/p4runtime/bin/python" network/install_static_mapping.py
 ```
 
-From the Mininet CLI:
+Restarting BMv2 clears runtime entries. Reinstall generation 1 after a fresh process.
 
-```text
-server python3 -m http.server 80 >/tmp/manta-http.log 2>&1 &
-vps1 python3 -m demos.vps_proxy 10.0.1.2 192.0.2.80 vps1 >/tmp/manta-vps1.log 2>&1 &
-client curl --fail --connect-timeout 5 http://10.0.0.100:8080/
-```
+Normal `Ctrl-C` cleanup removes BMv2, IPIP endpoints, routes, and Mininet namespaces. Use `sudo mn -c` only after abnormal termination leaves stale Mininet namespaces or interfaces.
 
-Restarting BMv2 clears runtime table entries. Reinstall generation 1 after every fresh BMv2 start.
+## Encapsulation
 
-The P4 path is a TCP-only prototype. Address translation and generation rotation are implemented at prototype level; established-flow overlap tracking, multi-service selectors, and production telemetry are not implemented.
-
-## Where to start
-
-1. [Mininet walkthrough](https://mininet.org/walkthrough/): try host connectivity, custom topologies, and connecting a remote controller.
-2. [Ryu switching tutorial](https://book.ryu-sdn.org/en/html/switching_hub.html): understand switch events and basic forwarding before adding mappings.
-3. [Ryu OpenFlow 1.3 reference](https://ryu.readthedocs.io/en/latest/ofproto_v1_3_ref.html): look up `OFPMatch`, `OFPFlowMod`, and `OFPActionSetField` for packet matching and rewriting.
+The verified demo-level IPv4-in-IPv4 boundary is: P4 creates the outer protocol-4 header and preserves the inner IPv4/TCP packet; Linux IPIP endpoints on `vps1`–`vps4` terminate the tunnel; the VPS proxy receives ordinary inner TCP; return traffic travels back toward `172.31.0.2` and P4 removes the outer header. WireGuard, external cloud VPS deployment, production MTU handling, and production security are not implemented.

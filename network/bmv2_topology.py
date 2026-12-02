@@ -39,6 +39,18 @@ VPS_HOSTS = (
 ORIGIN_CIDR = "10.0.5.2/24"
 ORIGIN_SERVICE_IP = "192.0.2.80"
 CLIENT_ROUTER_IP = str(ip_interface(PUBLIC_SITES[0][1]).network[1])
+IPIP_VPS_NAME = os.environ.get("MANTA_IPIP_VPS")
+IPIP_TUNNEL_PREFIX = os.environ.get("MANTA_IPIP_TUNNEL_PREFIX", "mipip_")
+IPIP_LEGACY_TUNNEL_NAME = os.environ.get("MANTA_IPIP_TUNNEL")
+IPIP_REMOTE_IP = os.environ.get("MANTA_IPIP_REMOTE_IP", INTERNAL_GATEWAY_IP)
+IPIP_INNER_ROUTE = os.environ.get(
+    "MANTA_IPIP_INNER_ROUTE",
+    str(ip_interface(PUBLIC_SITES[0][1]).network),
+)
+PUBLIC_IDENTITY_PORT_RANGE = os.environ.get(
+    "MANTA_PUBLIC_IDENTITY_PORT_RANGE",
+    "8080:8083",
+)
 BMV2_GRPC_ADDRESS = "127.0.0.1:9559"
 BMV2_CPU_PORT = "3"
 BMV2_PID_FILE = Path("/tmp/manta-simple-switch-grpc.pid")
@@ -217,12 +229,116 @@ def build_network():
     return Mininet(topo=Bmv2MantaTopo(), controller=None, build=True)
 
 
+def ipip_endpoint_configs():
+    """Return all configured VPS IPIP endpoints and deterministic tunnel names."""
+
+    if IPIP_VPS_NAME is not None and IPIP_VPS_NAME not in {name for name, _, _ in VPS_HOSTS}:
+        raise RuntimeError(f"Unknown IPIP VPS in MANTA_IPIP_VPS: {IPIP_VPS_NAME}")
+
+    endpoints = []
+    for name, cidr, _ in VPS_HOSTS:
+        if IPIP_VPS_NAME is not None and name != IPIP_VPS_NAME:
+            continue
+        if IPIP_VPS_NAME == name and IPIP_LEGACY_TUNNEL_NAME:
+            tunnel_name = IPIP_LEGACY_TUNNEL_NAME
+        else:
+            tunnel_name = f"{IPIP_TUNNEL_PREFIX}{name}"
+        if len(tunnel_name) > 15:
+            raise RuntimeError(f"IPIP tunnel name exceeds 15 characters: {tunnel_name}")
+        endpoints.append((name, str(ip_interface(cidr).ip), tunnel_name))
+    return endpoints
+
+
+def public_identity_port_range():
+    """Return a validated narrow TCP port range for the demo identities."""
+
+    try:
+        start, end = (int(value) for value in PUBLIC_IDENTITY_PORT_RANGE.split(":", 1))
+    except (TypeError, ValueError) as error:
+        raise RuntimeError(
+            "MANTA_PUBLIC_IDENTITY_PORT_RANGE must be START:END"
+        ) from error
+    if not 1 <= start <= end <= 65535:
+        raise RuntimeError(
+            "MANTA_PUBLIC_IDENTITY_PORT_RANGE must contain ports 1 through 65535"
+        )
+    if start == 1 and end == 65535:
+        raise RuntimeError(
+            "MANTA_PUBLIC_IDENTITY_PORT_RANGE must not allow all TCP ports"
+        )
+    return f"{start}:{end}" if start != end else str(start)
+
+
+def _command(node, args, *, stdin=None):
+    with node.popen(
+        args,
+        stdin=subprocess.PIPE if stdin is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as proc:
+        output, error = proc.communicate(
+            stdin.encode() if stdin is not None else None
+        )
+    return proc.returncode, output.decode().strip(), error.decode().strip()
+
+
 def _checked(node, args, *, stdin=None):
-    with node.popen(args, stdin=subprocess.PIPE if stdin is not None else None,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-        _, err = proc.communicate(stdin.encode() if stdin is not None else None)
-        if proc.returncode:
-            raise RuntimeError(f"{node.name}: {args[0]} failed: {err.decode().strip()}")
+    returncode, _, error = _command(node, args, stdin=stdin)
+    if returncode:
+        raise RuntimeError(f"{node.name}: {args[0]} failed: {error}")
+
+
+def configure_ipip_endpoint(net):
+    """Create all configured VPS IPIP endpoints idempotently."""
+
+    for vps_name, vps_ip, tunnel_name in ipip_endpoint_configs():
+        vps = net[vps_name]
+        show_args = ["ip", "tunnel", "show", "dev", tunnel_name]
+        returncode, details, error = _command(vps, show_args)
+        if returncode and details:
+            raise RuntimeError(
+                f"{vps_name}: could not inspect {tunnel_name}: {error}"
+            )
+
+        if not details:
+            _checked(
+                vps,
+                [
+                    "ip", "tunnel", "add", tunnel_name,
+                    "mode", "ipip", "local", vps_ip,
+                    "remote", IPIP_REMOTE_IP, "ttl", "64",
+                ],
+            )
+        elif (
+            f"local {vps_ip}" not in details
+            or f"remote {IPIP_REMOTE_IP}" not in details
+        ):
+            raise RuntimeError(
+                f"{vps_name}: existing {tunnel_name} has unexpected endpoints: "
+                f"{details}"
+            )
+
+        _checked(vps, ["ip", "link", "set", "dev", tunnel_name, "up"])
+        _checked(
+            vps,
+            ["ip", "route", "replace", IPIP_INNER_ROUTE, "dev", tunnel_name],
+        )
+
+
+def cleanup_ipip_endpoint(net):
+    """Remove all configured VPS IPIP endpoints idempotently."""
+
+    try:
+        endpoints = ipip_endpoint_configs()
+    except RuntimeError:
+        return
+    for vps_name, _, tunnel_name in endpoints:
+        vps = net[vps_name]
+        _command(
+            vps,
+            ["ip", "route", "del", IPIP_INNER_ROUTE, "dev", tunnel_name],
+        )
+        _command(vps, ["ip", "tunnel", "del", "dev", tunnel_name])
 
 
 def _forwarding_rules(allowed):
@@ -235,6 +351,8 @@ def _forwarding_rules(allowed):
 
 def configure_static_smoke_path(net):
     public, private = net["pubedge"], net["privedge"]
+    ipip_endpoints = ipip_endpoint_configs()
+    public_port_range = public_identity_port_range()
     _checked(public, ["ip", "neigh", "replace", PUBLIC_GATEWAY_IP, "lladdr",
                       PUBLIC_GATEWAY_MAC, "nud", "permanent", "dev", "pub-wan"])
     _checked(public, ["ip", "route", "replace", "10.0.0.0/24", "via", PUBLIC_GATEWAY_IP])
@@ -245,7 +363,7 @@ def configure_static_smoke_path(net):
     client_ip = str(ip_interface(PUBLIC_SITES[0][1]).ip)
     _checked(public, ["iptables-restore"], stdin=_forwarding_rules([
         f"-A FORWARD -i to-client -o pub-wan -s {client_ip} -d 10.0.0.0/24 "
-        "-p tcp --dport 8080 -j ACCEPT",
+        f"-p tcp --dport {public_port_range} -j ACCEPT",
     ]))
     origin = ip_interface(ORIGIN_CIDR).ip
     allowed, nat = [], ["*nat", ":PREROUTING ACCEPT [0:0]", ":POSTROUTING ACCEPT [0:0]"]
@@ -261,6 +379,16 @@ def configure_static_smoke_path(net):
                    f"-p tcp --dport 80 -j DNAT --to-destination {origin}")
         allowed.append(f"-A FORWARD -i to-{name} -o to-server -s {ip} -d {origin} "
                        f"-p tcp --dport 80 -m conntrack --ctorigdst {ORIGIN_SERVICE_IP} -j ACCEPT")
+    # Permit only configured VPS outer IPIP packets across the private edge.
+    for ipip_vps_name, ipip_vps_ip, _ in ipip_endpoints:
+        allowed.append(
+            f"-A FORWARD -i priv-wan -o to-{ipip_vps_name} "
+            f"-s {IPIP_REMOTE_IP} -d {ipip_vps_ip} -p 4 -j ACCEPT"
+        )
+        allowed.append(
+            f"-A FORWARD -i to-{ipip_vps_name} -o priv-wan "
+            f"-s {ipip_vps_ip} -d {IPIP_REMOTE_IP} -p 4 -j ACCEPT"
+        )
     nat.append(f"-A POSTROUTING -o to-server -d {origin} -p tcp --dport 80 -j MASQUERADE")
     _checked(private, ["iptables-restore"],
              stdin=_forwarding_rules(allowed) + "\n".join([*nat, "COMMIT", ""]))
@@ -273,6 +401,7 @@ def start_network(net):
 
     net.start()
     configure_static_smoke_path(net)
+    configure_ipip_endpoint(net)
     return start_bmv2()
 
 
@@ -280,6 +409,7 @@ def stop_network(net, bmv2_process=None):
     """Stop the scaffold and remove its Mininet namespaces and links."""
 
     stop_bmv2(bmv2_process)
+    cleanup_ipip_endpoint(net)
     net.stop()
 
 
@@ -290,7 +420,15 @@ def run_rotation_demo(net, p4runtime_python, *, debug=False):
     run_demo(net, p4runtime_python, debug=debug)
 
 
-def run_network(p4runtime_python=None, *, debug=False):
+def run_p4_encapsulation_demo(net, p4runtime_python, *, pause=False):
+    """Run the focused P4 packet-processing demo on an existing topology."""
+
+    from demos.p4_encapsulation_demo import run_p4_encapsulation_demo as run_demo
+
+    return run_demo(net, p4runtime_python, pause=pause)
+
+
+def run_network(p4runtime_python=None, *, debug=False, p4_demo=False, pause=False):
     """Run the interactive topology or the HTTP rotation demo."""
 
     net = build_network()
@@ -299,7 +437,11 @@ def run_network(p4runtime_python=None, *, debug=False):
         bmv2_process = start_network(net)
         if p4runtime_python is not None:
             try:
-                run_rotation_demo(net, p4runtime_python, debug=debug)
+                if p4_demo:
+                    if not run_p4_encapsulation_demo(net, p4runtime_python, pause=pause):
+                        raise SystemExit(1)
+                else:
+                    run_rotation_demo(net, p4runtime_python, debug=debug)
             except subprocess.TimeoutExpired as error:
                 raise SystemExit(f"FAIL. The demo did not finish within {error.timeout} seconds.") from None
             return
@@ -320,13 +462,25 @@ if __name__ == "__main__":
         raise SystemExit("Run inside the Linux VM: sudo python3 network/bmv2_topology.py")
     setLogLevel("info")
     parser = argparse.ArgumentParser(description=run_network.__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--rotation-demo", metavar="P4RUNTIME_PYTHON",
         help="rotate the HTTP service through the VPS hosts using this Python for P4Runtime",
     )
+    mode.add_argument(
+        "--p4-demo", metavar="P4RUNTIME_PYTHON",
+        help="run the focused P4 packet-processing and encapsulation demo",
+    )
     parser.add_argument("--debug", action="store_true",
                         help="include coordinator state and P4Runtime writes during the demo")
+    parser.add_argument("--pause", action="store_true",
+                        help="wait for Enter before returning from the focused P4 demo")
     args = parser.parse_args()
-    if args.rotation_demo and not __package__:
+    if (args.rotation_demo or args.p4_demo) and not __package__:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    run_network(args.rotation_demo, debug=args.debug)
+    run_network(
+        args.rotation_demo or args.p4_demo,
+        debug=args.debug,
+        p4_demo=args.p4_demo is not None,
+        pause=args.pause,
+    )
