@@ -5,6 +5,9 @@ import ipaddress
 import os
 import queue
 import sys
+import tempfile
+from datetime import datetime
+from threading import Lock
 from pathlib import Path
 
 from .interface import GatewayRuleInterface
@@ -216,29 +219,21 @@ def _print_rpc_error(operation, error):
     )
 
 
-def _print_update_details(
-    text_format,
-    label,
-    table,
-    action,
-    match_fields,
-    match_values,
-    parameters,
-    request,
-):
-    parameter_ids = _action_parameter_ids(action, parameters)
-    print(f"{label} update: table={table.preamble.name} table_id={table.preamble.id}")
-    print(f"  action={action.preamble.name} action_id={action.preamble.id}")
-    for field_name, value in zip(match_fields, match_values):
-        field = _required_match_fields(table, [field_name])[field_name]
-        print(f"  match field={field.name} field_id={field.id} value=0x{value.hex()}")
-    for parameter_name, value in parameters:
-        print(
-            f"  action parameter={parameter_name} "
-            f"parameter_id={parameter_ids[parameter_name]} value=0x{value.hex()}"
-        )
-    print("P4Runtime WriteRequest:")
-    print(text_format.MessageToString(request))
+def _open_write_log():
+    """Create a private archive for this gateway, owned by the VM user under sudo."""
+    owner = None
+    home = Path.home()
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and "SUDO_UID" in os.environ:
+        import pwd
+        owner = pwd.getpwuid(int(os.environ["SUDO_UID"]))
+        home = Path(owner.pw_dir)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=home, delete=False,
+                                         prefix=f"manta-p4-writes-{stamp}-", suffix=".log")
+    if owner is not None:
+        os.fchown(stream.fileno(), owner.pw_uid, owner.pw_gid)
+    print(f"P4 write log: {stream.name}", flush=True)
+    return stream
 
 
 class P4RuntimeSession:
@@ -306,6 +301,9 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
         self.p4info_path = Path(p4info_path)
         self.bmv2_json_path = Path(bmv2_json_path)
         self.backend_macs = None if backend_macs is None else dict(backend_macs)
+        self.write_count = 0
+        self._write_log = None
+        self._write_log_lock = Lock()
         self.trace_writes = trace_writes
         self.ipip_local_ip = self._configured_ip(
             ipip_local_ip or os.environ.get("MANTA_IPIP_LOCAL_IP", DEFAULT_IPIP_LOCAL_IP),
@@ -337,6 +335,17 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
         self._pre_activation = {}
         self._activation_committed = set()
         self._completed_rollbacks = set()
+
+    def close(self):
+        """Release the P4Runtime channel and primary election when the runtime stops."""
+        if self._session is not None:
+            self._session.close()
+            self._session = None
+
+        with self._write_log_lock:
+            if self._write_log is not None:
+                self._write_log.close()
+                self._write_log = None
 
     @staticmethod
     def _configured_ip(value, name):
@@ -546,19 +555,7 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
             ],
             _action(p4runtime_pb2, encapsulation_action, encapsulation_parameters),
         )
-        return (
-            ("forward", forward_table, forward_action, forward_names, forward_values, forward_parameters, forward),
-            ("reverse", reverse_table, reverse_action, reverse_names, reverse_values, reverse_parameters, reverse),
-            (
-                "encapsulation",
-                encapsulation_table,
-                encapsulation_action,
-                ("meta.active_generation_id",),
-                (_bytes_generation(generation.generation_id),),
-                encapsulation_parameters,
-                encapsulation,
-            ),
-        )
+        return (("forward", forward), ("reverse", reverse), ("encapsulation", encapsulation))
 
     def _selector_entities(self, generation_id):
         p4runtime_pb2 = self._bindings[3]
@@ -573,105 +570,63 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
                 [_exact_match(p4runtime_pb2, field, value)],
                 _action(p4runtime_pb2, self._selector_action, parameters),
             )
-            entities.append(
-                (
-                    f"selector-port-{port}",
-                    self._selector_table,
-                    self._selector_action,
-                    ("standard_metadata.ingress_port",),
-                    (value,),
-                    parameters,
-                    entity,
-                )
-            )
+            entities.append((f"selector-port-{port}", entity))
         return entities
 
-    def _write_update(self, entity, update_type):
-        p4runtime_pb2 = self._bindings[3]
-        request = p4runtime_pb2.WriteRequest(
-            device_id=DEVICE_ID,
-            election_id=self._session.election_id,
-        )
-        update = p4runtime_pb2.Update(type=update_type)
+    def _write_update(self, entity, update_type, label):
+        p4 = self._bindings[3]
+        request = p4.WriteRequest(device_id=DEVICE_ID, election_id=self._session.election_id)
+        update = request.updates.add(type=update_type)
         update.entity.CopyFrom(entity)
-        request.updates.append(update)
-        self._session.stub.Write(request)
+        if not self.trace_writes:
+            self._session.stub.Write(request)
+            return
 
-    def _write_selector_update(
-        self,
-        entity,
-        update_type,
-        text_format,
-        label,
-        table,
-        action,
-        names,
-        values,
-        parameters,
-    ):
-        p4runtime_pb2 = self._bindings[3]
-        request = p4runtime_pb2.WriteRequest(
-            device_id=DEVICE_ID,
-            election_id=self._session.election_id,
-        )
-        update = p4runtime_pb2.Update(type=update_type)
-        update.entity.CopyFrom(entity)
-        request.updates.append(update)
-        if self.trace_writes:
-            _print_update_details(text_format, label, table, action, names, values, parameters, request)
-        self._session.stub.Write(request)
+        with self._write_log_lock:
+            if self._write_log is None:
+                self._write_log = _open_write_log()
+            self.write_count += 1
+            reference = f"W{self.write_count:05d}"
+            operation = p4.Update.Type.Name(update_type)
+            stamp = datetime.now().strftime("%H:%M:%S")
+            body = self._bindings[1].MessageToString(request)
+            self._write_log.write(f"\n{reference}  {stamp}  {operation} {label}\n{body}\n")
+            self._write_log.flush()
+        try:
+            self._session.stub.Write(request)
+        except Exception as error:
+            with self._write_log_lock:
+                if self._write_log is not None:
+                    self._write_log.write(f"{reference}  FAILED: {error}\n")
+                    self._write_log.flush()
+            raise
 
     def _install_entries(self, generation, allow_existing=True):
-        p4runtime_pb2 = self._ensure_ready()
-        text_format = self._bindings[1]
-        for label, table, action, names, values, parameters, entity in self._mapping_entities(generation):
-            request = p4runtime_pb2.WriteRequest(
-                device_id=DEVICE_ID,
-                election_id=self._session.election_id,
-            )
-            update = p4runtime_pb2.Update(type=p4runtime_pb2.Update.INSERT)
-            update.entity.CopyFrom(entity)
-            request.updates.append(update)
-            if self.trace_writes:
-                _print_update_details(text_format, label, table, action, names, values, parameters, request)
+        p4 = self._ensure_ready()
+        for label, entity in self._mapping_entities(generation):
             try:
-                self._session.stub.Write(request)
+                self._write_update(entity, p4.Update.INSERT, label)
             except Exception as error:
                 grpc = self._bindings[0]
                 if not (allow_existing and isinstance(error, grpc.RpcError) and error.code() == grpc.StatusCode.ALREADY_EXISTS):
                     raise
-                self._write_update(entity, p4runtime_pb2.Update.MODIFY)
+                self._write_update(entity, p4.Update.MODIFY, label)
 
     def _delete_entries(self, generation):
-        p4runtime_pb2 = self._ensure_ready()
-        for _, _, _, _, _, _, entity in self._mapping_entities(generation):
+        p4 = self._ensure_ready()
+        for label, entity in self._mapping_entities(generation):
             try:
-                self._write_update(entity, p4runtime_pb2.Update.DELETE)
+                self._write_update(entity, p4.Update.DELETE, label)
             except Exception as error:
                 grpc = self._bindings[0]
                 if not (isinstance(error, grpc.RpcError) and error.code() == grpc.StatusCode.NOT_FOUND):
                     raise
 
     def _write_selector_generation(self, generation_id):
-        p4runtime_pb2 = self._ensure_ready()
-        text_format = self._bindings[1]
-        for label, table, action, names, values, parameters, entity in self._selector_entities(generation_id):
-            update_type = (
-                p4runtime_pb2.Update.MODIFY
-                if self._read_table_entry(entity)
-                else p4runtime_pb2.Update.INSERT
-            )
-            self._write_selector_update(
-                entity,
-                update_type,
-                text_format,
-                label,
-                table,
-                action,
-                names,
-                values,
-                parameters,
-            )
+        p4 = self._ensure_ready()
+        for label, entity in self._selector_entities(generation_id):
+            update_type = p4.Update.MODIFY if self._read_table_entry(entity) else p4.Update.INSERT
+            self._write_update(entity, update_type, label)
 
     def _read_table_entry(self, entity):
         p4runtime_pb2 = self._bindings[3]
@@ -757,7 +712,7 @@ class Bmv2P4RuntimeGateway(GatewayRuleInterface):
         try:
             self._ensure_ready()
             entities = self._mapping_entities(generation)
-            if not all(self._read_table_entry(item[-1]) for item in entities):
+            if not all(self._read_table_entry(entity) for _, entity in entities):
                 return GatewayResult.failure(
                     "verify_staged",
                     "NOT_READY",

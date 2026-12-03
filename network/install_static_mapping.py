@@ -20,7 +20,13 @@ def install():
         internal_endpoint=InternalEndpoint("10.0.1.2", 80),
         protocol="TCP",
     )
-    result = Bmv2P4RuntimeGateway().apply_mapping(generation)
+    gateway = Bmv2P4RuntimeGateway()
+    try:
+        result = gateway.apply_mapping(generation)
+    finally:
+        if gateway.write_count:
+            print(f"P4 writes W00001-W{gateway.write_count:05d}")
+        gateway.close()
     if not result.success:
         raise SystemExit(
             f"static mapping installation failed: {result.code}: {result.message}"

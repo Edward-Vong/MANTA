@@ -41,7 +41,7 @@ def percentage(count, total):
 class TelemetrySimulator:
     """Generate fake network measurements for different conditions without accessing a real network."""
 
-    def __init__(self, samples_per_scenario=3, seed=7, scenarios=SCENARIOS):
+    def __init__(self, samples_per_scenario=3, seed=7, scenarios=SCENARIOS, *, repeat=False):
         """Check the settings and initialize the scenarios, random generator, and sample counter."""
         if type(samples_per_scenario) is not int or samples_per_scenario < 1:
             raise ValueError("samples_per_scenario must be a positive integer")
@@ -51,6 +51,7 @@ class TelemetrySimulator:
             raise ValueError("Unknown or empty scenario list")
 
         self.samples_per_scenario = samples_per_scenario
+        self.repeat = repeat
         self.random = random.Random(seed)
         self.index = 0
 
@@ -111,7 +112,9 @@ class TelemetrySimulator:
     def fetch_network_parameters(self):
         """Return the next sample of timing, packet loss, and handoff statistics, or raise StopIteration when finished."""
         scenario_index, offset = divmod(self.index, self.samples_per_scenario)
-        if scenario_index >= len(self.scenarios):
+        if self.repeat:
+            scenario_index %= len(self.scenarios)
+        elif scenario_index >= len(self.scenarios):
             raise StopIteration
 
         scenario = self.scenarios[scenario_index]

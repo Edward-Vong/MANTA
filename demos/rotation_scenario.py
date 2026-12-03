@@ -4,6 +4,7 @@ import asyncio
 from email.parser import Parser
 from functools import partial
 import json
+from itertools import cycle
 import logging
 import os
 from pathlib import Path
@@ -13,6 +14,8 @@ import tempfile
 from uuid import uuid4
 
 from gateway.bmv2 import AsyncBmv2CoordinatorAdapter, Bmv2P4RuntimeGateway
+from demos.gateway_packets import ProbeReceipt, observe_probe
+from manta import log as console, report, report_policy
 
 from controller.handoff import HandoffControl, HandoffSession, acknowledge, read_update
 from controller.rotation_api import INTERVAL_PATH, RotationInterval, serve_rotation_api
@@ -73,7 +76,7 @@ class MininetClient:
         args = ["curl", "--disable", "--noproxy", "*", "--include", "--silent", "--show-error",
                 "--fail", "--max-time", "3"]
         if not retired:
-            args.extend(["--retry", "2", "--retry-connrefused"])
+            args.extend(["--retry", "2", "--retry-connrefused", "--write-out", "\n%{local_port} %{http_code}"])
         result = subprocess.run(
             self.namespace + args + [url], capture_output=True, text=True, timeout=15,
         )
@@ -89,11 +92,14 @@ class MininetClient:
             if result.returncode:
                 raise RuntimeError(f"The client could not reach {name} at {address}. "
                                    f"curl reported {result.stderr.strip()}")
-            headers, _, body = result.stdout.partition("\n\n")
+            response, _, transfer = result.stdout.rpartition("\n")
+            headers, _, body = response.partition("\n\n")
             fields = Parser().parsestr(headers.partition("\n")[2])
             if fields.get("X-Manta-VPS") != backend["marker"] or body != origin_marker:
                 raise RuntimeError(f"{address} did not return the origin's probe through {name}.")
             log.info("Confirmed. The origin answered through %s at %s.", name, address)
+            local_port, status = transfer.split()
+            return ProbeReceipt(int(local_port), status, body)
 
 
 def client_handoff(service_id, interface, gateway_ip, key_path):
@@ -119,14 +125,16 @@ async def wait_for_rotation_interval(interval, probe):
         await asyncio.gather(asyncio.to_thread(probe), asyncio.sleep(min(remaining, 1)))
 
 
-async def run(run_dir, client_pid, interface, gateway_ip, public_ip, *, debug=False):
+async def run(run_dir, client_pid, interface, gateway_ip, public_ip, *, debug=False, continuous=False):
     run_dir = Path(run_dir)
     backends = json.loads((run_dir / "backends.json").read_text(encoding="ascii"))
+    ports = json.loads((run_dir / "gateway-ports.json").read_text(encoding="ascii")) if continuous else None
     origin_marker = (run_dir / "origin" / "probe.txt").read_text(encoding="ascii")
     endpoints = [PublicIdentity(host["ip"], 80) for host in backends]
     initial = MappingGeneration("manta-http", 1, PublicIdentity(public_ip, 8080),
                                 endpoints[0])
-    adapter = AsyncBmv2CoordinatorAdapter(Bmv2P4RuntimeGateway(trace_writes=debug))
+    gateway = Bmv2P4RuntimeGateway()
+    adapter = AsyncBmv2CoordinatorAdapter(gateway)
     store = JsonStateStore(run_dir / "journal.json", [initial])
     key = os.urandom(32)
     with tempfile.NamedTemporaryFile(dir=run_dir, delete=False) as key_file:
@@ -140,8 +148,7 @@ async def run(run_dir, client_pid, interface, gateway_ip, public_ip, *, debug=Fa
                                       service_backends={initial.service_id: endpoints})
     try:
         serving = backends[0]["name"]
-        log.info("Starting with %s. The client will check each of the %d VPS hosts, then return to %s.",
-                 serving, len(backends), serving)
+        report(f"Starting {initial.service_id} on {serving}")
         if not await adapter.stage_mapping(initial):
             raise RuntimeError(f"The gateway could not prepare the first route to {serving}.")
         if not await adapter.verify_staged(initial):
@@ -151,66 +158,91 @@ async def run(run_dir, client_pid, interface, gateway_ip, public_ip, *, debug=Fa
         await coordinator.recover()
         interval = RotationInterval()
 
+        def check_probe(generation, identity, backend, marker, *, retired=False):
+            if ports:
+                return observe_probe(ports, client.probe, generation, identity, backend, marker, retired=retired)
+            return client.probe(identity, backend, marker, retired=retired)
+
         async def check_rotations():
             current = initial
-            await asyncio.to_thread(client.probe, current.identity, backends[0], origin_marker)
-            for number, expected in enumerate(backends[1:] + backends[:1], start=1):
+            await asyncio.to_thread(check_probe, current.generation_id, current.identity, backends[0], origin_marker)
+            report(f"Ready: {backends[0]['name']} | {public_ip}:{current.identity.public_port} | "
+                   f"P4 W00001-W{gateway.write_count:05d}")
+            destinations = backends[1:] + backends[:1]
+            source = backends[0]
+            for number, expected in enumerate(cycle(destinations) if continuous else destinations, start=1):
                 previous = current
-                source = backends[number - 1]
                 serving = source["name"]
                 name = expected["name"]
                 log.info("Waiting to switch to %s (current interval: %d seconds).", name, interval.seconds)
                 probe = partial(client.probe, current.identity, source, origin_marker)
                 await wait_for_rotation_interval(interval, probe)
-                log.info("Switch %d of %d. Moving traffic from %s to %s.",
-                         number, len(backends), serving, name)
-                result = await coordinator.rotate(RotationRequest(uuid4().hex, initial.service_id))
+                report(f"Rotation {number}: {serving} -> {name}", section=True)
+                first_write = gateway.write_count + 1
+                request = RotationRequest(uuid4().hex, initial.service_id, policy_id="interval",
+                                          reason="configured_interval_elapsed")
+                result = await coordinator.rotate(request)
+                writes = (f"P4 W{first_write:05d}-W{gateway.write_count:05d}"
+                          if gateway.write_count >= first_write else "no P4 writes")
                 if result.state != RotationState.COMPLETE:
                     reason = FAILURE_REASONS.get(result.error, result.error or result.state.value)
-                    raise RuntimeError(f"The switch from {serving} to {name} did not finish because {reason}.")
+                    raise RuntimeError(f"Rotation {number}: {reason} ({writes})")
+                report(f"Rotation {number}: handoff acknowledged | {writes}")
                 current = store.load().active[initial.service_id]
                 if current.internal_endpoint.public_ip != expected["ip"]:
                     raise RuntimeError(f"The rotator selected {current.internal_endpoint.public_ip}. "
                                        f"This switch should have selected {name} at {expected['ip']}.")
-                await asyncio.to_thread(client.probe, current.identity, expected, origin_marker)
-                await asyncio.to_thread(client.probe, previous.identity, None, None, retired=True)
+                await asyncio.to_thread(check_probe, current.generation_id, current.identity, expected, origin_marker)
+                await asyncio.to_thread(check_probe, current.generation_id, previous.identity, None, None, retired=True)
+                report(f"Rotation {number} complete: {name} serving {current.identity.public_ip}:"
+                       f"{current.identity.public_port} | {previous.identity.public_ip} retired")
+                source = expected
 
         with serve_rotation_api(interval.adjust) as server:
             log.info("Rotation API listening at http://127.0.0.1:%d%s", server.server_port, INTERVAL_PATH)
-            collector = TelemetryCollector(TelemetrySimulator())
+            collector = TelemetryCollector(TelemetrySimulator(repeat=continuous))
             policy = PolicyManager(coordinator, collector, interval.seconds, api_port=server.server_port)
             rotations = asyncio.create_task(check_rotations())
             try:
                 while not rotations.done():
+                    before = interval.seconds
                     feedback = await policy.tick(initial.service_id, WINDOW_SECONDS, collector)
                     if feedback["triggered"] and not feedback["result"]:
                         raise RuntimeError("The controller did not accept the policy interval update.")
-                    log.info("Synthetic telemetry: %s. Rotation interval: %d seconds.",
-                             feedback["reason"], interval.seconds)
+                    report_policy(initial.service_id, feedback, before, interval.seconds)
                     await asyncio.wait({rotations}, timeout=WINDOW_SECONDS)
                 await rotations
             finally:
                 rotations.cancel()
                 await asyncio.gather(rotations, return_exceptions=True)
-            log.info("PASS. All %d VPS hosts forwarded to the origin in order. The final request used %s.",
-                     len(backends), backends[0]["name"])
+            report(f"PASS: {len(backends)} handoffs verified | back on {serving}")
     finally:
         try:
             await coordinator.close()
         finally:
             key_path.unlink(missing_ok=True)
+            gateway.close()
 
 
 if __name__ == "__main__":
     debug = os.environ.get("MANTA_ROTATION_DEBUG") == "1"
     logging.basicConfig(level=logging.INFO if debug else logging.ERROR,
-                        format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
-    log.setLevel(logging.INFO)
+                        format="%(asctime)s %(name)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    log.setLevel(logging.INFO if debug else logging.WARNING)
+    console.setLevel(logging.INFO)
+    console.propagate = False
+    console.addHandler(logging.StreamHandler(sys.stdout))
     try:
         if sys.argv[1:2] == ["--client-handoff"]:
             client_handoff(*sys.argv[2:])
         else:
-            asyncio.run(run(*sys.argv[1:], debug=debug))
+            continuous = sys.argv[1:2] == ["--runtime"]
+            arguments = sys.argv[2:] if continuous else sys.argv[1:]
+            asyncio.run(run(*arguments, debug=debug, continuous=continuous))
+    except KeyboardInterrupt:
+        sys.exit(130)
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
         log.error("FAIL. %s", error, exc_info=debug)
+        if sys.argv[1:2] != ["--client-handoff"]:
+            report(f"FAIL: {error}")
         sys.exit(1)

@@ -112,7 +112,7 @@ class TelemetryCollector:
   # Initialize new TelemetryCollector with connection to service with service_id
   def __init__(self, service):
       """Connect this telemetry collector to a service."""
-      log.info(f"Telemetry: Collector connected to service {service}")
+      log.info("Telemetry collector using %s", type(service).__name__ if service else "built-in sample")
       self.service = service
 
   # Make an observation of the network for X seconds, then calls analysis function
@@ -120,7 +120,9 @@ class TelemetryCollector:
       """Return one already-classified observation for a service."""
 
       stats = self.emulation_data if self.service is None else self.service.fetch_network_parameters()
-      log.info("Telemetry: Collector received network telemetry data.")
+      log.info("Telemetry service=%s sample=%s source=%s rtt_ms=%s loss_percent=%s handoff_failures=%s",
+               service_id, stats.get("sample_id"), stats.get("source"), stats.get("rtt_ms"),
+               stats.get("packet_loss_percent"), stats.get("handoff_failures"))
       return self.analyze_network(elapsed, stats)
 
   # Builds an observation object using network stats
@@ -244,14 +246,14 @@ class PolicyManager:
       log.error("Policy: Attempted to evaluate a telemetry observation, but none was provided.")
       raise TypeError("Policy changes requires a TelemetryObservation")
     if not observation.rotation_requested:
-      log.error("Policy: Observation received, but no rotation requested, should be investigated")
+      log.info("Policy: Skipping interval update for %s (%s)", service_id, observation.reason)
       return {
         "triggered": False,
         "service_id": service_id,
         "reason": observation.reason,
         "explanation": observation.explanation,
       }
-    log.info("Policy: Received valid observatioon, triggering interval update process.")
+    log.info("Policy: Received valid observation, requesting interval update.")
     return await self._trigger_rotation(service_id, observation.reason, "telemetry", observation.explanation)
 
   # Call TelemetryCollector to observe, analyze, and return status

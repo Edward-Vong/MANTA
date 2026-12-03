@@ -1,5 +1,10 @@
-from policy import PolicyManager, TelemetryCollector
-from policy.telemetry_emulator import TelemetrySimulator
+"""Replay the team's synthetic telemetry samples through the policy and interval API."""
+
+import asyncio
+
+from controller.rotation_api import RotationInterval, serve_rotation_api
+from policy.policy import PolicyManager, TelemetryCollector
+from manta import report_policy
 
 
 telemetry_list = [
@@ -131,6 +136,22 @@ telemetry_list = [
     },
 ]
 
-def run_policy_demo():
-    tc = TelemetryCollector(TelemetrySimulator())
-    pm = PolicyManager("Rotation coordinator here", tc, 10)
+async def run_policy_demo():
+    interval = RotationInterval()
+    collector = TelemetryCollector(None)
+    with serve_rotation_api(interval.adjust, port=0) as api:
+        policy = PolicyManager(None, collector, interval.seconds, api_port=api.server_port)
+        for sample in telemetry_list:
+            before = interval.seconds
+            observation = collector.analyze_network(sample["window_seconds"], sample)
+            feedback = await policy.evaluate_observation(sample["service_id"], observation)
+            if feedback["triggered"] and not feedback["result"]:
+                raise SystemExit("FAIL. The controller did not accept the policy update.")
+            report_policy(sample["scenario"], feedback, before, interval.seconds)
+
+
+if __name__ == "__main__":
+    from manta import configure_logging
+
+    configure_logging()
+    asyncio.run(run_policy_demo())

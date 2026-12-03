@@ -5,6 +5,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import logging
 from pathlib import Path
 from threading import Lock, Thread
 
@@ -55,6 +56,9 @@ def _create_server(adjust_interval: Callable[[str], int], port: int | None = Non
 
     class RotationHandler(BaseHTTPRequestHandler):
         timeout = 3
+
+        def log_message(self, format, *args):
+            logging.getLogger(__name__).info(format, *args)
 
         def do_POST(self):
             if self.path != INTERVAL_PATH:

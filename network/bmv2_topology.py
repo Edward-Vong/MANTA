@@ -1,6 +1,7 @@
 """Routed Mininet sites connected through the MANTA BMv2 gateway."""
 
 import argparse
+from contextlib import contextmanager, nullcontext
 from ipaddress import ip_interface
 import os
 import shutil
@@ -151,7 +152,7 @@ def verify_bmv2_interfaces():
         )
 
 
-def start_bmv2():
+def start_bmv2(*, switch_console=False):
     """Start the compiled pipeline after Mininet has created its interfaces."""
 
     cleanup_stale_bmv2()
@@ -166,21 +167,19 @@ def start_bmv2():
             + "; run bash network/build_p4.sh first"
         )
     verify_bmv2_interfaces()
-    log = BMV2_LOG_FILE.open("ab")
-    try:
+    with (nullcontext(sys.stderr) if switch_console else BMV2_LOG_FILE.open("ab")) as log:
         process = subprocess.Popen(
             bmv2_command(executable),
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-    finally:
-        log.close()
     BMV2_PID_FILE.write_text(str(process.pid))
     time.sleep(0.5)
     if process.poll() is not None:
         cleanup_stale_bmv2()
-        raise RuntimeError(f"simple_switch_grpc exited; see {BMV2_LOG_FILE}")
+        destination = "the runtime log" if switch_console else BMV2_LOG_FILE
+        raise RuntimeError(f"simple_switch_grpc exited; see {destination}")
     return process
 
 
@@ -396,13 +395,13 @@ def configure_static_smoke_path(net):
         _checked(edge, ["sysctl", "-qw", "net.ipv4.ip_forward=1"])
 
 
-def start_network(net):
+def start_network(net, *, switch_console=False):
     """Start Mininet, then BMv2, and return the BMv2 process."""
 
     net.start()
     configure_static_smoke_path(net)
     configure_ipip_endpoint(net)
-    return start_bmv2()
+    return start_bmv2(switch_console=switch_console)
 
 
 def stop_network(net, bmv2_process=None):
@@ -428,13 +427,21 @@ def run_p4_encapsulation_demo(net, p4runtime_python, *, pause=False):
     return run_demo(net, p4runtime_python, pause=pause)
 
 
-def run_network(p4runtime_python=None, *, debug=False, p4_demo=False, pause=False):
-    """Run the interactive topology or the HTTP rotation demo."""
-
+@contextmanager
+def running_network(*, switch_console=False):
+    """Own one Mininet topology and its BMv2 process for the whole session."""
     net = build_network()
     bmv2_process = None
     try:
-        bmv2_process = start_network(net)
+        bmv2_process = start_network(net, switch_console=switch_console)
+        yield net
+    finally:
+        stop_network(net, bmv2_process)
+
+
+def run_network(p4runtime_python=None, *, debug=False, p4_demo=False, pause=False):
+    """Run the interactive topology or the HTTP rotation demo."""
+    with running_network() as net:
         if p4runtime_python is not None:
             try:
                 if p4_demo:
@@ -453,8 +460,6 @@ def run_network(p4runtime_python=None, *, debug=False, p4_demo=False, pause=Fals
         )
         info("*** Type exit to stop the scaffold.\n\n")
         CLI(net)
-    finally:
-        stop_network(net, bmv2_process)
 
 
 if __name__ == "__main__":

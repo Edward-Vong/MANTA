@@ -30,7 +30,7 @@ class Reporter:
 
     def phase(self, number, title, passed, details=()):
         status = "PASS" if passed else "FAIL"
-        self.write(f"[{number}/6] {title:.<37} {status}")
+        self.write(f"[{number}/6] {title} | {status}")
         for detail in details:
             self.write(f"     {detail}")
 
@@ -139,6 +139,8 @@ def _install_generation(p4runtime_python, evidence_path):
     Path(evidence_path).write_text(
         result.stdout + "\n" + result.stderr, encoding="utf-8"
     )
+    if result.stdout:
+        print(result.stdout, end="", flush=True)
     return result.returncode == 0
 
 
@@ -258,11 +260,13 @@ def run_p4_encapsulation_demo(
         after = vps_log_path.read_text(encoding="utf-8", errors="replace")
         before_requests = before.count('"GET ')
         after_requests = after.count('"GET ')
-        unmapped_ok = unmapped_status != 0 and after_requests == before_requests
+        unmapped_ok = unmapped_status == 28 and after_requests == before_requests
+        client_result = "timeout" if unmapped_status == 28 else f"curl exit {unmapped_status}"
         reporter.phase(
             6, "Unmapped identity drop", unmapped_ok,
-            ["P4 mapping-table miss; packet dropped",
-             "No generic sender-authentication claim"],
+            ["Public lookup: active generation + destination IP + TCP port",
+             "Default on miss: drop before IPIP encapsulation",
+             f"Client: {client_result} | new HTTP log entries: {after_requests - before_requests}"],
         )
         complete = all([encapsulation_ok, http_ok, return_ok, unmapped_ok])
         reporter.write("=" * 40)
