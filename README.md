@@ -9,7 +9,7 @@ From the repository root, choose one command. Both launchers build the P4 pipeli
 | Command | What it runs |
 | --- | --- |
 | `python3 manta.py` | Continuous rotation with telemetry, policy, and gateway packet traces. Press Ctrl+C to stop. |
-| `python3 demo.py` | Guided demo. Press Enter for each stage in order: rotator, telemetry and policy, then P4 gateway. |
+| `python3 demo.py` | Guided demo. Press Enter for each stage: fixed-interval handoffs, telemetry and policy, then the P4 gateway. |
 
 The VM needs Mininet, `p4c`, `simple_switch_grpc`, and Python 3.10+ with the P4Runtime and gRPC bindings in `~/venvs/p4runtime`. Set `BMV2_SWITCH_BIN` or `P4RUNTIME_PYTHON` if your executables are elsewhere. The [VM setup script](network/setup-vm.sh) installs the Mininet/Ryu environment. The P4 toolchain requires separate setup.
 

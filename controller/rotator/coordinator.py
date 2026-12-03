@@ -390,6 +390,7 @@ class RotationCoordinator:
                      old.identity.public_port, target, record.gateway_staged, record.committed,
                      record.cleanup_confirmed, elapsed_ms, record.error or "-", extra={
             "request_id": record.request.request_id,
+            "rotation_state": state.value,
             "service_id": record.request.service_id,
             "generation_id": record.generation_id,
             "error_code": record.error,

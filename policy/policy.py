@@ -142,28 +142,28 @@ class TelemetryCollector:
           if value is None:
               continue
           if key == "rtt_ms" and value > 80:
-              issues_identified.append("Average RTT over 80 ms")
+              issues_identified.append(f"Mean RTT: {value:g} ms (threshold: 80 ms)")
               latency_issue = True
           elif key == "rtt_p95_ms" and value > 60:
-              issues_identified.append("95th percentile RTT over 60 ms")
+              issues_identified.append(f"95th percentile RTT: {value:g} ms (threshold: 60 ms)")
               latency_issue = True
           elif key == "rtt_max_ms" and value > 300:
-              issues_identified.append("Max RTT over 300 ms")
+              issues_identified.append(f"Max RTT: {value:g} ms (threshold: 300 ms)")
               latency_issue = True
           elif key == "packet_loss_percent" and value > 5.0:
-              issues_identified.append("Packet loss greater than 5%")
+              issues_identified.append(f"Packet loss: {value:g}% (threshold: 5%)")
               packet_issue = True
           elif key == "max_loss_burst_packets" and value > 5:
-              issues_identified.append("Max burst packet loss greater than 5")
+              issues_identified.append(f"Longest loss burst: {value:g} packets (threshold: 5 packets)")
               packet_issue = True
           elif key == "handoff_failure_percent" and value > 0.0:
-              issues_identified.append("Handoff failure detected")
+              issues_identified.append(f"Failed handoffs: {value:g}% of attempts")
               handoff_issue = True
 
       if (latency_issue or packet_issue or handoff_issue):
           reason = "Poor"
       else:
-          issues_identified.append("No network issues identified")
+          issues_identified.append("No alert threshold crossed")
 
       log.info(f"Telemetry: Analysis complete, conditions {reason}")
 

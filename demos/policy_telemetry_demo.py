@@ -14,7 +14,7 @@ telemetry_list = [
       "collected_at": "2026-11-18T21:34:25.394486Z",
       "scenario": "healthy",
       "sample_id": 2,
-      "service_id": "web",
+      "service_id": "manta-http",
       "window_start_seconds": 20,
       "window_seconds": 10,
       "rtt_ms": 3.05,
@@ -35,7 +35,7 @@ telemetry_list = [
       "collected_at": "2026-11-18T21:34:25.395484Z",
       "scenario": "latency",
       "sample_id": 3,
-      "service_id": "web",
+      "service_id": "manta-http",
       "window_start_seconds": 30,
       "window_seconds": 10,
       "rtt_ms": 83.68,
@@ -56,7 +56,7 @@ telemetry_list = [
       "collected_at": "2026-11-18T21:34:25.401990Z",
       "scenario": "handoff_failure",
       "sample_id": 15,
-      "service_id": "web",
+      "service_id": "manta-http",
       "window_start_seconds": 150,
       "window_seconds": 10,
       "rtt_ms": 3.04,
@@ -77,7 +77,7 @@ telemetry_list = [
       "collected_at": "2026-11-18T21:34:25.399986Z",
       "scenario": "burst_loss",
       "sample_id": 13,
-      "service_id": "web",
+      "service_id": "manta-http",
       "window_start_seconds": 130,
       "window_seconds": 10,
       "rtt_ms": 2.98,
@@ -98,7 +98,7 @@ telemetry_list = [
       "collected_at": "2026-11-18T21:34:25.397484Z",
       "scenario": "latency_spike",
       "sample_id": 8,
-      "service_id": "web",
+      "service_id": "manta-http",
       "window_start_seconds": 80,
       "window_seconds": 10,
       "rtt_ms": 10.56,
@@ -119,7 +119,7 @@ telemetry_list = [
       "collected_at": "2026-11-18T21:34:25.398484Z",
       "scenario": "loss",
       "sample_id": 9,
-      "service_id": "web",
+      "service_id": "manta-http",
       "window_start_seconds": 90,
       "window_seconds": 10,
       "rtt_ms": 2.96,
@@ -147,7 +147,7 @@ async def run_policy_demo():
             feedback = await policy.evaluate_observation(sample["service_id"], observation)
             if feedback["triggered"] and not feedback["result"]:
                 raise SystemExit("FAIL. The controller did not accept the policy update.")
-            report_policy(sample["scenario"], feedback, before, interval.seconds)
+            report_policy(feedback["service_id"], feedback, before, interval.seconds)
 
 
 if __name__ == "__main__":

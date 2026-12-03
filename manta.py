@@ -33,10 +33,10 @@ def report(message, *, section=False):
 
 
 def report_policy(label, feedback, before, after):
-    reasons = ", ".join(feedback.get("explanation", ()))
     interval = f"{before}s -> {after}s" if before != after else f"{after}s (unchanged)"
     message = f"Policy: {label} | {feedback['reason']} | interval: {interval}"
-    report(f"{message}\n          {reasons}" if reasons else message, section=True)
+    lines = [message, *(f"          {reason}" for reason in feedback.get("explanation", ()))]
+    report("\n".join(lines), section=True)
 
 
 def run_logged(command, *, diagnostics=False):

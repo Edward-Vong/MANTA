@@ -41,6 +41,30 @@ FAILURE_REASONS = {
 }
 
 
+class HandoffProgress(logging.Handler):
+    """Show each coordinator phase once, even when it journals several updates."""
+
+    messages = {
+        RotationState.STAGING: "Preparing the new gateway route",
+        RotationState.NOTIFYING: "Route verified | notifying the client",
+        RotationState.ACTIVATING: "Client acknowledged | activating the new route",
+        RotationState.RETIRING: "New route active | retiring the old route after the overlap",
+        RotationState.ROLLBACK: "Rolling back the handoff",
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.last_phase = None
+
+    def emit(self, record):
+        state = getattr(record, "rotation_state", None)
+        if state in self.messages:
+            phase = (record.request_id, state)
+            if phase != self.last_phase:
+                self.last_phase = phase
+                report(f"Handoff: {self.messages[state]}")
+
+
 class MininetClient:
     """Prepare a route through the site's router and probe from the client namespace."""
 
@@ -170,14 +194,14 @@ async def run(run_dir, client_pid, interface, gateway_ip, public_ip, *, debug=Fa
                    f"P4 W00001-W{gateway.write_count:05d}")
             destinations = backends[1:] + backends[:1]
             source = backends[0]
-            for number, expected in enumerate(cycle(destinations) if continuous else destinations, start=1):
+            for expected in cycle(destinations) if continuous else destinations:
                 previous = current
                 serving = source["name"]
                 name = expected["name"]
                 log.info("Waiting to switch to %s (current interval: %d seconds).", name, interval.seconds)
                 probe = partial(client.probe, current.identity, source, origin_marker)
                 await wait_for_rotation_interval(interval, probe)
-                report(f"Rotation {number}: {serving} -> {name}", section=True)
+                report(f"Rotation: {serving} -> {name}", section=True)
                 first_write = gateway.write_count + 1
                 request = RotationRequest(uuid4().hex, initial.service_id, policy_id="interval",
                                           reason="configured_interval_elapsed")
@@ -186,21 +210,26 @@ async def run(run_dir, client_pid, interface, gateway_ip, public_ip, *, debug=Fa
                           if gateway.write_count >= first_write else "no P4 writes")
                 if result.state != RotationState.COMPLETE:
                     reason = FAILURE_REASONS.get(result.error, result.error or result.state.value)
-                    raise RuntimeError(f"Rotation {number}: {reason} ({writes})")
-                report(f"Rotation {number}: handoff acknowledged | {writes}")
+                    raise RuntimeError(f"Rotation: {reason} ({writes})")
+                report(f"Rotation: checking the new and retired addresses | {writes}")
                 current = store.load().active[initial.service_id]
                 if current.internal_endpoint.public_ip != expected["ip"]:
                     raise RuntimeError(f"The rotator selected {current.internal_endpoint.public_ip}. "
                                        f"This switch should have selected {name} at {expected['ip']}.")
                 await asyncio.to_thread(check_probe, current.generation_id, current.identity, expected, origin_marker)
                 await asyncio.to_thread(check_probe, current.generation_id, previous.identity, None, None, retired=True)
-                report(f"Rotation {number} complete: {name} serving {current.identity.public_ip}:"
+                report(f"Rotation complete: {name} serving {current.identity.public_ip}:"
                        f"{current.identity.public_port} | {previous.identity.public_ip} retired")
                 source = expected
 
+        if not continuous:
+            await check_rotations()
+            report(f"PASS: {len(backends)} handoffs verified | back on {serving}")
+            return
+
         with serve_rotation_api(interval.adjust) as server:
             log.info("Rotation API listening at http://127.0.0.1:%d%s", server.server_port, INTERVAL_PATH)
-            collector = TelemetryCollector(TelemetrySimulator(repeat=continuous))
+            collector = TelemetryCollector(TelemetrySimulator(repeat=True))
             policy = PolicyManager(coordinator, collector, interval.seconds, api_port=server.server_port)
             rotations = asyncio.create_task(check_rotations())
             try:
@@ -215,7 +244,6 @@ async def run(run_dir, client_pid, interface, gateway_ip, public_ip, *, debug=Fa
             finally:
                 rotations.cancel()
                 await asyncio.gather(rotations, return_exceptions=True)
-            report(f"PASS: {len(backends)} handoffs verified | back on {serving}")
     finally:
         try:
             await coordinator.close()
@@ -226,7 +254,9 @@ async def run(run_dir, client_pid, interface, gateway_ip, public_ip, *, debug=Fa
 
 if __name__ == "__main__":
     debug = os.environ.get("MANTA_ROTATION_DEBUG") == "1"
-    logging.basicConfig(level=logging.INFO if debug else logging.ERROR,
+    diagnostics = logging.StreamHandler()
+    diagnostics.setLevel(logging.INFO if debug else logging.ERROR)
+    logging.basicConfig(level=logging.INFO, handlers=[diagnostics],
                         format="%(asctime)s %(name)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     log.setLevel(logging.INFO if debug else logging.WARNING)
     console.setLevel(logging.INFO)
@@ -236,6 +266,7 @@ if __name__ == "__main__":
         if sys.argv[1:2] == ["--client-handoff"]:
             client_handoff(*sys.argv[2:])
         else:
+            logging.getLogger("controller.rotator").addHandler(HandoffProgress())
             continuous = sys.argv[1:2] == ["--runtime"]
             arguments = sys.argv[2:] if continuous else sys.argv[1:]
             asyncio.run(run(*arguments, debug=debug, continuous=continuous))
